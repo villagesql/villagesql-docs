@@ -1,7 +1,7 @@
 ---
-title: "MySQL での一括挿入"
+title: "MySQL の一括挿入: 複数行 INSERT、LOAD DATA、バッチサイズ"
 sidebarTitle: "一括での挿入"
-description: "MySQL に大量のデータを効率よく挿入する方法: 複数行 INSERT、LOAD DATA INFILE、INSERT...SELECT、キーの無効化、およびパフォーマンスのためのトランザクションのバッチ処理。"
+description: "MySQL に BULK INSERT ステートメントはありません。複数行 INSERT、LOAD DATA INFILE、またはクライアント側でのバッチ処理を使い、各バッチが max_allowed_packet に収まるサイズにします。"
 keywords: "mysql bulk insert, mysql load data infile, mysql batch insert, mysql fast insert, mysql import csv, mysql bulk load performance"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-行を 1 行ずつ挿入することは、大きなインポートを遅くする最も手っ取り早い方法です。MySQL は単一行の `INSERT` をそれぞれ完全なトランザクションのコミット（解析、計画、実行、fsync）として処理します。規模が大きくなると、この行ごとのオーバーヘッドが支配的になります。これを避ける方法を説明します。
+MySQL に `BULK INSERT` ステートメントはありません。サーバーはこれを構文エラーとして拒否します。
+
+```sql
+BULK INSERT products FROM '/tmp/products.csv';
+```
+
+```text
+ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'BULK INSERT products FROM '/tmp/products.csv'' at line 1
+```
+
+多数の行を一度にロードするには、複数行 `INSERT`、`LOAD DATA INFILE`、`INSERT ... SELECT`、またはクライアントが 1 つのトランザクションで囲む挿入のバッチを使います。このページでは、それぞれの方法と、バッチサイズの決め方を説明します。
+
+行を 1 行ずつ挿入することは、大きなインポートを遅くする最も手っ取り早い方法です。MySQL は単一行の `INSERT` をそれぞれ完全なトランザクションのコミット（解析、計画、実行、fsync）として処理します。規模が大きくなると、この行ごとのオーバーヘッドが支配的になります。
 
 ## 複数行 INSERT {#multi-row-insert}
 
@@ -30,6 +42,38 @@ INSERT INTO products (name, price) VALUES
 
 バッチサイズは重要です。1 ステートメントあたり数百から数千行が通常は最適です。バッチが大きすぎるとメモリの負荷が増え、トランザクションの時間が長くなります。ワークロードに合った最適な値はベンチマークで見つけてください。1 バッチあたり 500〜2000 行がよくある出発点です。
 
+## バッチサイズと max_allowed_packet {#batch-size-and-max_allowed_packet}
+
+サーバーは `max_allowed_packet` システム変数より大きいステートメントを拒否するため、この変数が 1 つの複数行 `INSERT` の上限を決めます。バッチサイズを選ぶ前に、値を確認してください。
+
+```sql
+SHOW VARIABLES LIKE 'max_allowed_packet';
+```
+
+```text
++--------------------+----------+
+| Variable_name      | Value    |
++--------------------+----------+
+| max_allowed_packet | 67108864 |
++--------------------+----------+
+```
+
+デフォルトは 64 MB（67108864 バイト）です。以下の例では、上限を 1 MB に設定しています。`big_insert.sql` には、50,000 行の `INSERT` が 1 つ入っており、その長さは 1,183,930 バイトです。
+
+```sql
+SET GLOBAL max_allowed_packet = 1048576;
+```
+
+```bash
+mysql shop < big_insert.sql
+```
+
+```text
+ERROR 1153 (08S01) at line 1: Got a packet bigger than 'max_allowed_packet' bytes
+```
+
+ステートメントは全体として失敗し、テーブルには 50,000 行のうち 1 行も入りません。サーバーは接続も閉じます。同じ 1 MB の上限のままでも、同じ行を 25,000 行ずつ、それぞれ約 590 KB の 2 つのステートメントに分割すればロードできます。バッチは行数ではなくバイト数で測り、各ステートメントを `max_allowed_packet` 未満に保ってください。テストが終わったら、`SET GLOBAL max_allowed_packet = 67108864;` で上限をデフォルトに戻します。
+
 ## トランザクションのバッチ処理 {#transaction-batching}
 
 多数の INSERT を 1 つのトランザクションで囲むと、ステートメントごとのコミットのオーバーヘッドを避けられます。
@@ -49,7 +93,7 @@ COMMIT;
 
 ## LOAD DATA INFILE {#load-data-infile}
 
-大きな CSV のインポートでは、`LOAD DATA INFILE` が MySQL ネイティブの選択肢として最速です。行ごとの SQL 解析を省略するため、バッチ化した INSERT よりも大幅に高速です。
+大きな CSV のインポートでは、`LOAD DATA LOCAL INFILE` が MySQL ネイティブの選択肢として最速です。[パフォーマンスの比較](#performance-comparison)で測定した実行では、100,000 行を 0.17 秒でロードしました。1 ステートメントあたり 1000 行の複数行 INSERT では 0.26 秒でした。
 
 ```sql
 LOAD DATA INFILE '/var/lib/mysql-files/products.csv'
@@ -121,17 +165,19 @@ SET unique_checks = 0;
 SET unique_checks = 1;
 ```
 
-ロードが終わったら、直ちにこれらを再度有効にしてください。実際に重複を含むデータに対して `unique_checks` を無効にすると、インデックスが破損します。
+ロードが終わったら、直ちにこれらを再度有効にしてください。`unique_checks` を無効にするのは、データに重複キーがないと確信できる場合だけにしてください。MySQL マニュアルも、InnoDB への一括ロードについてそのように勧めています。
 
 ## パフォーマンスの比較 {#performance-comparison}
 
-| 方法 | 相対速度 | 最適な用途 |
+以下の時間は、1 つの Docker コンテナ（VillageSQL 0.0.8、MySQL 8.4.11、デフォルト設定）での 1 回の実行によるものです。`AUTO_INCREMENT` の主キーを持つ空の InnoDB テーブルに、2 列の行を 100,000 行ロードしました。クライアントは同じコンテナ内で実行しました。
+
+| 方法 | 100,000 行の所要時間 | 最適な用途 |
 |:-------|:--------------|:---------|
-| 単一行 INSERT（自動コミット） | 最も遅い | 少量、対話的な操作 |
-| 単一行 INSERT（トランザクションでバッチ化） | 2〜5 倍速い | 中程度の量 |
-| 複数行 INSERT | 5〜20 倍速い | ほとんどの一括ロード |
-| LOAD DATA INFILE | 最速（単一行の 10〜100 倍速いことが多い） | 大きな CSV のインポート |
-| INSERT...SELECT | 速い（サーバー側でのコピー） | テーブル間のコピー |
+| 単一行 INSERT（自動コミット） | 49.20 秒 | 少量、対話的な操作 |
+| 単一行 INSERT（トランザクションでバッチ化） | 2.67 秒 | 中程度の量 |
+| 複数行 INSERT、1 ステートメントあたり 1000 行 | 0.26 秒 | ほとんどの一括ロード |
+| LOAD DATA LOCAL INFILE | 0.17 秒 | 大きな CSV のインポート |
+| ステージングテーブルからの INSERT...SELECT | 0.17 秒 | テーブル間のコピー |
 
 正確な数値は、行のサイズ、インデックス、ハードウェア、および構成に大きく依存します。個別のケースについてはベンチマークを取ってください。
 
@@ -156,7 +202,6 @@ SET unique_checks = 1;
 | `ERROR 1290: The MySQL server is running with the --secure-file-priv option` | ファイルを `SHOW VARIABLES LIKE 'secure_file_priv'` で示されるディレクトリに移動するか、`LOAD DATA LOCAL INFILE` を使います |
 | `ERROR 3948: Loading local data is disabled` | サーバー側で `SET GLOBAL local_infile = 1`、クライアント側で `--local-infile=1` を指定して有効にします |
 | バッチ化しても一括挿入がまだ遅い | `autocommit` が ON になっていないか確認します。各ステートメントが個別にコミットされます。明示的な `BEGIN...COMMIT` ブロックで囲みます |
-| `unique_checks` を無効にした後、クリーンなはずのデータで重複キーエラーが出る | `unique_checks = 0` はロード中に一意性を検証しませんが、重複があるとインデックスを破損させます。必ず事前に検証します |
 | `LOAD DATA` が行を誤って解析する | `FIELDS TERMINATED BY`、`ENCLOSED BY`、および `LINES TERMINATED BY` が実際のファイル形式と一致しているか確認します。ロード後に `SHOW WARNINGS` を使います |
 
 これらのロード手法は、拡張機能を備えた MySQL のドロップイン代替である [VillageSQL](https://villagesql.com/install) でもそのまま動作します。

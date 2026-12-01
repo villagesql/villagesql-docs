@@ -1,7 +1,7 @@
 ---
-title: "Bulk Inserts in MySQL"
+title: "MySQL Bulk Insert: Multi-Row INSERT, LOAD DATA, and Batch Size"
 sidebarTitle: "Inserting in Bulk"
-description: "How to insert large amounts of data into MySQL efficiently: multi-row INSERT, LOAD DATA INFILE, INSERT...SELECT, disabling keys, and transaction batching for performance."
+description: "MySQL does not have a BULK INSERT statement. Use multi-row INSERT, LOAD DATA INFILE, or batching in the client, and size each batch to fit max_allowed_packet."
 keywords: "mysql bulk insert, mysql load data infile, mysql batch insert, mysql fast insert, mysql import csv, mysql bulk load performance"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-Inserting rows one at a time is the fastest way to make a large import slow. MySQL processes each single-row `INSERT` as a full transaction commit — parse, plan, execute, fsync. At scale, that per-row overhead dominates. Here's how to avoid it.
+MySQL does not have a `BULK INSERT` statement. The server rejects it as a syntax error:
+
+```sql
+BULK INSERT products FROM '/tmp/products.csv';
+```
+
+```text
+ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'BULK INSERT products FROM '/tmp/products.csv'' at line 1
+```
+
+To load many rows at once, use a multi-row `INSERT`, `LOAD DATA INFILE`, `INSERT ... SELECT`, or batches of inserts that the client wraps in one transaction. This page covers each method and how to size a batch.
+
+Inserting rows one at a time is the fastest way to make a large import slow. MySQL processes each single-row `INSERT` as a full transaction commit — parse, plan, execute, fsync. At scale, that per-row overhead dominates.
 
 ## Multi-Row INSERT
 
@@ -30,6 +42,38 @@ INSERT INTO products (name, price) VALUES
 
 Batch size matters. A few hundred to a few thousand rows per statement is typically optimal — larger batches increase memory pressure and extend transaction duration. Benchmark to find the sweet spot for your workload; 500–2000 rows per batch is a common starting point.
 
+## Batch Size and max_allowed_packet
+
+The server refuses any statement larger than the `max_allowed_packet` system variable, so this variable sets the upper limit on one multi-row `INSERT`. Check the value before you choose a batch size:
+
+```sql
+SHOW VARIABLES LIKE 'max_allowed_packet';
+```
+
+```text
++--------------------+----------+
+| Variable_name      | Value    |
++--------------------+----------+
+| max_allowed_packet | 67108864 |
++--------------------+----------+
+```
+
+The default is 64 MB (67108864 bytes). In the example below, the limit is set to 1 MB, and `big_insert.sql` holds one `INSERT` of 50,000 rows that is 1,183,930 bytes long:
+
+```sql
+SET GLOBAL max_allowed_packet = 1048576;
+```
+
+```bash
+mysql shop < big_insert.sql
+```
+
+```text
+ERROR 1153 (08S01) at line 1: Got a packet bigger than 'max_allowed_packet' bytes
+```
+
+The statement fails as a whole, and the table gets none of the 50,000 rows. The server also closes the connection. With the same 1 MB limit, the same rows load when you split them into two statements of 25,000 rows each, about 590 KB each. Measure a batch in bytes, not in rows, and keep each statement below `max_allowed_packet`. When you finish the test, set the limit back to the default with `SET GLOBAL max_allowed_packet = 67108864;`.
+
 ## Transaction Batching
 
 Wrapping many INSERTs in a single transaction avoids per-statement commit overhead:
@@ -49,7 +93,7 @@ Combine this with multi-row INSERT: batch rows into groups of 500–1000 per sta
 
 ## LOAD DATA INFILE
 
-For large CSV imports, `LOAD DATA INFILE` is the fastest native MySQL option — significantly faster than batched INSERTs because it bypasses SQL parsing for each row.
+For large CSV imports, `LOAD DATA LOCAL INFILE` is the fastest native MySQL option. In the run measured under [Performance Comparison](#performance-comparison), it loaded 100,000 rows in 0.17 s, against 0.26 s for multi-row INSERTs of 1000 rows each.
 
 ```sql
 LOAD DATA INFILE '/var/lib/mysql-files/products.csv'
@@ -121,17 +165,19 @@ SET unique_checks = 0;
 SET unique_checks = 1;
 ```
 
-Re-enable these immediately after the load. Disabling `unique_checks` on data that actually has duplicates produces a corrupt index.
+Re-enable these immediately after the load. Turn off `unique_checks` only when you are certain the data has no duplicate keys, as the MySQL manual advises for bulk loads into InnoDB.
 
 ## Performance Comparison
 
-| Method | Relative speed | Best for |
+The times below come from one run on one Docker container (VillageSQL 0.0.8, MySQL 8.4.11, default settings), loading 100,000 two-column rows into an empty InnoDB table with an `AUTO_INCREMENT` primary key. The client ran in the same container.
+
+| Method | Time for 100,000 rows | Best for |
 |:-------|:--------------|:---------|
-| Single-row INSERT (auto-commit) | Slowest | Small volumes, interactive |
-| Single-row INSERT (batched in transaction) | 2–5× faster | Moderate volumes |
-| Multi-row INSERT | 5–20× faster | Most bulk loads |
-| LOAD DATA INFILE | Fastest (often 10–100× faster than single-row) | Large CSV imports |
-| INSERT...SELECT | Fast (server-side copy) | Table-to-table copies |
+| Single-row INSERT (auto-commit) | 49.20 s | Small volumes, interactive |
+| Single-row INSERT (batched in transaction) | 2.67 s | Moderate volumes |
+| Multi-row INSERT, 1000 rows per statement | 0.26 s | Most bulk loads |
+| LOAD DATA LOCAL INFILE | 0.17 s | Large CSV imports |
+| INSERT...SELECT from a staging table | 0.17 s | Table-to-table copies |
 
 Exact numbers depend heavily on row size, indexes, hardware, and configuration. Benchmark your specific case.
 
@@ -156,7 +202,6 @@ No. Triggers fire for every row affected, including those loaded by `LOAD DATA I
 | `ERROR 1290: The MySQL server is running with the --secure-file-priv option` | Move the file to the directory shown by `SHOW VARIABLES LIKE 'secure_file_priv'`, or use `LOAD DATA LOCAL INFILE` |
 | `ERROR 3948: Loading local data is disabled` | Enable with `SET GLOBAL local_infile = 1` on server and `--local-infile=1` on client |
 | Bulk insert still slow after batching | Check if `autocommit` is ON — each statement commits individually; wrap in explicit `BEGIN...COMMIT` blocks |
-| Duplicate key errors on known-clean data after disabling `unique_checks` | `unique_checks = 0` does not validate uniqueness during load but corrupts the index if duplicates exist — always validate first |
 | `LOAD DATA` misparses rows | Check `FIELDS TERMINATED BY`, `ENCLOSED BY`, and `LINES TERMINATED BY` match your actual file format; use `SHOW WARNINGS` after the load |
 
 These loading techniques work unchanged on [VillageSQL](https://villagesql.com/install), a drop-in replacement for MySQL with extensions.

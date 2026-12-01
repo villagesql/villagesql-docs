@@ -1,7 +1,7 @@
 ---
-title: "在 MySQL 中加密列"
+title: "用 AES_ENCRYPT 进行 MySQL 列加密：使用 CBC，而不是默认的 ECB"
 sidebarTitle: "加密列"
-description: "如何在 MySQL 中加密敏感的列数据——为什么 MySQL 的 AES_ENCRYPT 使用不安全的默认模式，以及 VillageSQL 的 encrypt() 如何自动修复这一问题。"
+description: "用 AES_ENCRYPT 加密 MySQL 中的单个列，了解为什么默认的 ECB 模式会泄露重复的值，并手动或通过 VillageSQL 的 encrypt() 使用带随机 IV 的 CBC。"
 keywords: "mysql encrypt column, mysql AES_ENCRYPT secure, mysql column encryption, mysql encrypt PII, mysql aes cbc iv, mysql encrypt decrypt data"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL 内置了 `AES_ENCRYPT()`。问题在于它的默认模式——`aes-128-ecb`——是不安全的。ECB 加密是确定性的：用同一个密钥加密同一段明文，总是产生同样的密文。看到您加密列的攻击者无需知道密钥就能发现重复的值。VillageSQL 的 `encrypt()` 自动使用带随机 IV 的 CBC 模式，所以相同的输入每次都产生不同的输出。
+要在 MySQL 中安全地加密列，请把 `block_encryption_mode` 设为 `aes-256-cbc`，用 `AES_ENCRYPT(value, key, iv)` 和来自 `RANDOM_BYTES(16)` 的 16 字节随机 IV 加密每个值，并把密文和 IV 存储在 `VARBINARY` 列中。如果没有这项设置，`AES_ENCRYPT(value, key)` 使用默认模式 `aes-128-ecb`，它对真实数据并不安全。ECB 加密是确定性的：用同一个密钥加密同一段明文，总是产生同样的密文。看到您加密列的攻击者无需知道密钥就能发现重复的值。VillageSQL 的 `encrypt()` 自动使用带随机 IV 的 CBC 模式，所以相同的输入每次都产生不同的输出。
+
+## 列加密、表空间加密与 TLS {#column-encryption-tablespace-encryption-and-tls}
+
+MySQL 可以在三个位置加密数据：
+
+| 类型 | 它保护什么 |
+|:---|:---|
+| 列加密（本页） | 您所选列中的值。能读取表但不持有密钥的用户只能看到密文。 |
+| 表空间加密 | 磁盘上的 InnoDB 表文件。它需要服务器中加载了密钥环（keyring）。 |
+| TLS | 客户端与服务器之间的流量。 |
+
+[MySQL 安全加固](/zh/guides/security-hardening)介绍 TLS 连接。
 
 ## MySQL 的默认值：ECB 模式 {#the-mysql-default-ecb-mode}
 
@@ -87,7 +99,24 @@ SELECT email, CONVERT(decrypt(ssn_enc, @key, 'aes-256') USING utf8mb4) AS ssn FR
 
 ### 存储什么 {#what-to-store}
 
-`VARBINARY` 列保存的是密文，前面加上了 IV（16 字节）。当明文长度恰好是 16 的倍数时，PKCS7 填充总是会添加一个完整的额外 AES 块（16 字节）——填充永远不会是零字节。所以安全的公式是明文长度 + 总共 32 字节（16 字节用于 IV，最多 16 字节用于填充）。为列留出余量：
+`VARBINARY` 列保存的是密文，前面加上了 IV（16 字节）。当明文长度恰好是 16 的倍数时，PKCS7 填充总是会添加一个完整的额外 AES 块（16 字节），所以填充永远不会是零字节。因此，安全的公式是明文长度 + 总共 32 字节（16 字节用于 IV，最多 16 字节用于填充）。`LENGTH()` 显示了 15、16 和 17 字节明文的存储大小：
+
+```sql
+SET @key = 'my-32-byte-key-for-aes-256-here!';
+SELECT LENGTH(encrypt(REPEAT('x', 15), @key, 'aes-256')) AS len_15,
+       LENGTH(encrypt(REPEAT('x', 16), @key, 'aes-256')) AS len_16,
+       LENGTH(encrypt(REPEAT('x', 17), @key, 'aes-256')) AS len_17;
+```
+
+```
++--------+--------+--------+
+| len_15 | len_16 | len_17 |
++--------+--------+--------+
+|     32 |     48 |     48 |
++--------+--------+--------+
+```
+
+为列留出余量：
 
 ```sql
 -- For strings up to ~200 chars: VARBINARY(255) is sufficient

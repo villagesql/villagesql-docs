@@ -1,7 +1,7 @@
 ---
-title: "MySQL 中的批量插入"
+title: "MySQL 批量插入：多行 INSERT、LOAD DATA 与批次大小"
 sidebarTitle: "批量插入"
-description: "如何高效地向 MySQL 插入大量数据：多行 INSERT、LOAD DATA INFILE、INSERT...SELECT、禁用键，以及为提升性能而进行事务批处理。"
+description: "MySQL 没有 BULK INSERT 语句。请使用多行 INSERT、LOAD DATA INFILE，或在客户端进行批处理，并让每个批次的大小不超过 max_allowed_packet。"
 keywords: "mysql bulk insert, mysql load data infile, mysql batch insert, mysql fast insert, mysql import csv, mysql bulk load performance"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-逐行插入是让大型导入变慢的最快方法。MySQL 把每条单行 `INSERT` 都作为一次完整的事务提交来处理——解析、规划、执行、fsync。在大规模下，这种每行开销占据主导。下面介绍如何避免它。
+MySQL 没有 `BULK INSERT` 语句。服务器会把它当作语法错误拒绝：
+
+```sql
+BULK INSERT products FROM '/tmp/products.csv';
+```
+
+```text
+ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'BULK INSERT products FROM '/tmp/products.csv'' at line 1
+```
+
+要一次加载很多行，请使用多行 `INSERT`、`LOAD DATA INFILE`、`INSERT ... SELECT`，或者由客户端包在一个事务中的成批插入。本页介绍每种方法，以及如何确定批次大小。
+
+逐行插入是让大型导入变慢的最快方法。MySQL 把每条单行 `INSERT` 都作为一次完整的事务提交来处理——解析、规划、执行、fsync。在大规模下，这种每行开销占据主导。
 
 ## 多行 INSERT {#multi-row-insert}
 
@@ -30,6 +42,38 @@ INSERT INTO products (name, price) VALUES
 
 批次大小很重要。每条语句几百到几千行通常是最优的——更大的批次会增加内存压力并延长事务持续时间。请通过基准测试找到适合您工作负载的最佳值；每批 500–2000 行是常见的起点。
 
+## 批次大小与 max_allowed_packet {#batch-size-and-max_allowed_packet}
+
+服务器会拒绝任何大于 `max_allowed_packet` 系统变量的语句，所以这个变量决定了一条多行 `INSERT` 的大小上限。在选择批次大小之前，请先查看它的值：
+
+```sql
+SHOW VARIABLES LIKE 'max_allowed_packet';
+```
+
+```text
++--------------------+----------+
+| Variable_name      | Value    |
++--------------------+----------+
+| max_allowed_packet | 67108864 |
++--------------------+----------+
+```
+
+默认值是 64 MB（67108864 字节）。在下面的示例中，上限被设为 1 MB，而 `big_insert.sql` 中有一条包含 50,000 行的 `INSERT`，长度为 1,183,930 字节：
+
+```sql
+SET GLOBAL max_allowed_packet = 1048576;
+```
+
+```bash
+mysql shop < big_insert.sql
+```
+
+```text
+ERROR 1153 (08S01) at line 1: Got a packet bigger than 'max_allowed_packet' bytes
+```
+
+这条语句整体失败，这 50,000 行一行也没有进入表中。服务器还会关闭连接。在同样的 1 MB 上限下，把这些行拆成两条各 25,000 行的语句（每条约 590 KB），它们就能加载成功。请按字节而不是按行数衡量批次，并让每条语句都小于 `max_allowed_packet`。测试结束后，请用 `SET GLOBAL max_allowed_packet = 67108864;` 把上限恢复为默认值。
+
 ## 事务批处理 {#transaction-batching}
 
 将多条 INSERT 包在一个事务中可以避免每条语句的提交开销：
@@ -49,7 +93,7 @@ COMMIT;
 
 ## LOAD DATA INFILE {#load-data-infile}
 
-对于大型 CSV 导入，`LOAD DATA INFILE` 是最快的 MySQL 原生选项——比批量 INSERT 快得多，因为它跳过了对每一行的 SQL 解析。
+对于大型 CSV 导入，`LOAD DATA LOCAL INFILE` 是最快的 MySQL 原生选项。在[性能比较](#performance-comparison)所测量的那次运行中，它用 0.17 s 加载了 100,000 行，而每条 1000 行的多行 INSERT 用了 0.26 s。
 
 ```sql
 LOAD DATA INFILE '/var/lib/mysql-files/products.csv'
@@ -121,17 +165,19 @@ SET unique_checks = 0;
 SET unique_checks = 1;
 ```
 
-加载完成后请立即重新启用这些设置。对实际存在重复的数据禁用 `unique_checks` 会产生损坏的索引。
+加载完成后请立即重新启用这些设置。只有在您确定数据中没有重复键时才关闭 `unique_checks`，这也是 MySQL 手册对 InnoDB 批量加载的建议。
 
 ## 性能比较 {#performance-comparison}
 
-| 方法 | 相对速度 | 最适合 |
+下面的时间来自在一个 Docker 容器（VillageSQL 0.0.8、MySQL 8.4.11、默认设置）上的一次运行：把 100,000 行两列数据加载到一张主键为 `AUTO_INCREMENT` 的空 InnoDB 表中。客户端运行在同一个容器中。
+
+| 方法 | 加载 100,000 行的时间 | 最适合 |
 |:-------|:--------------|:---------|
-| 单行 INSERT（自动提交） | 最慢 | 小数据量、交互式 |
-| 单行 INSERT（在事务中批处理） | 快 2–5 倍 | 中等数据量 |
-| 多行 INSERT | 快 5–20 倍 | 大多数批量加载 |
-| LOAD DATA INFILE | 最快（通常比单行快 10–100 倍） | 大型 CSV 导入 |
-| INSERT...SELECT | 快（服务器端复制） | 表到表的复制 |
+| 单行 INSERT（自动提交） | 49.20 s | 小数据量、交互式 |
+| 单行 INSERT（在事务中批处理） | 2.67 s | 中等数据量 |
+| 多行 INSERT，每条语句 1000 行 | 0.26 s | 大多数批量加载 |
+| LOAD DATA LOCAL INFILE | 0.17 s | 大型 CSV 导入 |
+| 从暂存表 INSERT...SELECT | 0.17 s | 表到表的复制 |
 
 具体数字在很大程度上取决于行大小、索引、硬件和配置。请对您的具体情况进行基准测试。
 
@@ -156,7 +202,6 @@ SET unique_checks = 1;
 | `ERROR 1290: The MySQL server is running with the --secure-file-priv option` | 把文件移到 `SHOW VARIABLES LIKE 'secure_file_priv'` 显示的目录中，或使用 `LOAD DATA LOCAL INFILE` |
 | `ERROR 3948: Loading local data is disabled` | 在服务器上用 `SET GLOBAL local_infile = 1` 启用，在客户端上用 `--local-infile=1` 启用 |
 | 批处理后批量插入仍然很慢 | 检查 `autocommit` 是否为 ON——每条语句单独提交；请包在显式的 `BEGIN...COMMIT` 块中 |
-| 禁用 `unique_checks` 后，已知干净的数据出现重复键错误 | `unique_checks = 0` 在加载期间不验证唯一性，但如果存在重复，它会损坏索引——务必先验证 |
 | `LOAD DATA` 错误解析行 | 检查 `FIELDS TERMINATED BY`、`ENCLOSED BY` 和 `LINES TERMINATED BY` 是否与实际文件格式一致；加载后使用 `SHOW WARNINGS` |
 
 这些加载技术在 [VillageSQL](https://villagesql.com/install) 上无需改动即可使用，它是带扩展的 MySQL 直接替代品。

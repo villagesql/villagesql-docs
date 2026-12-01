@@ -1,7 +1,7 @@
 ---
-title: "将 PostgreSQL 转换为 MySQL：迁移指南"
+title: "将 PostgreSQL 转换为 MySQL：方法与完整示例"
 sidebarTitle: "从 PostgreSQL 迁移"
-description: "如何将 PostgreSQL 数据库迁移到 MySQL：数据类型映射、AUTO_INCREMENT 与序列的对比、SQL 方言差异，以及需要避免的迁移陷阱。"
+description: "用 pg_dump、CSV 导出和 LOAD DATA 将 PostgreSQL 数据库转换为 MySQL，或用 Debezium 让两者保持同步。包含类型映射表，以及一个把一张表从头到尾迁移过去的完整示例。"
 keywords: "postgresql to mysql migration, postgres to mysql, mysql vs postgresql differences, mysql auto_increment vs sequence, mysql migration guide, convert postgresql schema to mysql, mysql dialect differences, convert postgresql to mysql, postgresql to mysql converter, convert postgres to mysql, migrate data from postgres to mysql, migrate postgres database to mysql"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-PostgreSQL 和 MySQL 共享 ANSI SQL 语法，但在足够多的方面存在分歧，因此迁移需要仔细关注数据类型、默认行为和 SQL 方言差异。大部分工作是模式转换，以及修复依赖 PostgreSQL 特有功能的查询。
+要将 PostgreSQL 数据库转换为 MySQL，请用 `pg_dump -s` 导出模式，把它转换为 MySQL 语法，把每张表的数据导出为 CSV，再用 `LOAD DATA LOCAL INFILE` 加载 CSV。如果 PostgreSQL 数据库在迁移期间必须保持在线，请改用 Debezium 把它的变更流式传输到 MySQL。没有任何工具能正确转换每一种模式，所以请预期要手动修复数据类型和 PostgreSQL 特有的查询。这些手动工作占了大部分工作量，下面各节会介绍它们：类型映射、方言差异，以及一个把一张表从头到尾迁移过去的[完整示例](#worked-example-convert-one-table)。
 
 本指南介绍从 PostgreSQL 迁移到 MySQL，这是迁移到 [VillageSQL](https://villagesql.com/install) 之类 MySQL 兼容服务器时的常见方向——VillageSQL 是一个开源的 MySQL 即插即用替代品，并在其之上添加了 PostgreSQL 风格的扩展框架。正因为有这个框架，本指南不仅涵盖您的模式和数据，还为您的 PostgreSQL 扩展安排了落脚之处；请参阅下面的[迁移您的扩展](#bringing-your-extensions)。如果您是反方向迁移数据，下面的类型映射和方言差异反过来同样适用，但迁移工具部分不适用。
 
@@ -25,14 +25,155 @@ PostgreSQL 和 MySQL 共享 ANSI SQL 语法，但在足够多的方面存在分�
 ```bash
 # Schema only, plain SQL text
 pg_dump -s -f schema.sql mydb
-
-# Data only, as INSERT statements (portable, but slower to load than COPY)
-pg_dump -a --inserts -f data.sql mydb
 ```
 
-`pg_dump` 的模式输出使用 PostgreSQL 语法（`SERIAL`、`BOOLEAN`、PostgreSQL 特有的 `CREATE TABLE` 子句），因此模式文件需要按照下面的类型映射表手动转换，才能在 MySQL 上运行。没有任何工具能在每种情况下都自动且正确地完成这种转换——请把它当作大多数迁移的默认路径。
+`pg_dump` 的模式输出使用 PostgreSQL 语法（`SERIAL`、`BOOLEAN`、PostgreSQL 特有的 `CREATE TABLE` 子句），因此模式文件需要按照下面的类型映射表手动转换，才能在 MySQL 上运行。
 
 **带 JDBC sink 连接器的 Debezium**（[debezium.io](https://debezium.io)，Apache-2.0 许可证，积极维护中）读取 PostgreSQL 的预写日志，并通过 Kafka Connect 将变更流式传输到 MySQL，提供持续复制而不是一次性复制。当源数据库在迁移期间必须保持在线并可写，或者您需要的是持续同步而不是一次切换时，它是正确的工具。它需要一个运行中的 Kafka 和 Kafka Connect 集群，这比一次性迁移所需的基础设施多得多——对于单次切换，请改用 `pg_dump`。
+
+## 完整示例：转换一张表 {#worked-example-convert-one-table}
+
+本示例用 `pg_dump`、一个 CSV 文件和 `LOAD DATA LOCAL INFILE`，把一张小的 `customers` 表从 PostgreSQL 16 迁移到 MySQL 8.4。这张表包含最常需要注意的四种列类型：`SERIAL`、`BOOLEAN`、`TIMESTAMP` 和 `TEXT`。
+
+**1. PostgreSQL 中的源表**（数据库 `shop`）：
+
+```sql
+CREATE TABLE customers (
+    id         SERIAL PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+INSERT INTO customers (email, is_active, created_at) VALUES
+    ('ana@example.com',  true,  '2026-01-15 09:30:00'),
+    ('ben@example.com',  false, '2026-02-03 14:05:00'),
+    ('cleo@example.com', true,  '2026-03-21 18:45:00');
+```
+
+**2. 转储这张表的模式。** 用 `-s`（仅模式）和 `-t`（单张表）运行 `pg_dump`：
+
+```bash
+pg_dump -s -t customers shop
+```
+
+下面是输出中描述这张表的语句。完整输出还包含 PostgreSQL 设置、注释和所有权语句，MySQL 不需要它们：
+
+```sql
+CREATE TABLE public.customers (
+    id integer NOT NULL,
+    email text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE public.customers_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.customers_id_seq OWNED BY public.customers.id;
+
+ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('public.customers_id_seq'::regclass);
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+```
+
+`pg_dump` 把 `SERIAL` 列写成一个 `integer` 列、一个序列，以及一个调用 `nextval()` 的默认值。在 MySQL 中，这三者合为一个 `AUTO_INCREMENT` 列。
+
+**3. 把这张表转换为 MySQL 语法。** 在 MySQL 中创建数据库 `shop`，然后在其中运行这条语句：
+
+```sql
+CREATE TABLE customers (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+每处改动都来自[类型映射表](#data-type-mapping)：`SERIAL` 变成 `INT AUTO_INCREMENT`，`BOOLEAN` 变成 `TINYINT(1)`，`timestamp without time zone` 变成 `DATETIME`，后者同样不存储时区。默认值 `now()` 变成 `CURRENT_TIMESTAMP`。MySQL 8.4 会创建这张表并返回一条警告，1681 `Integer display width is deprecated and will be removed in a future release.`，原因是 `TINYINT(1)` 中的 `(1)`。
+
+**4. 把数据从 PostgreSQL 导出为 CSV。** `psql` 命令 `\copy` 把文件写在运行 `psql` 的机器上，所以它不需要数据库服务器上的文件访问权限：
+
+```bash
+psql -d shop -c "\copy customers TO 'customers.csv' CSV HEADER"
+```
+
+```text
+COPY 3
+```
+
+文件有一个标题行，PostgreSQL 把每个 `BOOLEAN` 值写成 `t` 或 `f`：
+
+```text
+id,email,is_active,created_at
+1,ana@example.com,t,2026-01-15 09:30:00
+2,ben@example.com,f,2026-02-03 14:05:00
+3,cleo@example.com,t,2026-03-21 18:45:00
+```
+
+**5. 把 CSV 加载到 MySQL。** `LOAD DATA LOCAL INFILE` 从客户端机器读取文件，服务器和客户端都必须允许它。服务器变量 `local_infile` 默认是 `OFF`。在您打开它之前，加载会失败并报 `ERROR 3948 (42000): Loading local data is disabled; this must be enabled on both the client and server sides`。请以拥有 `SYSTEM_VARIABLES_ADMIN` 权限的用户（例如 root）打开它：
+
+```sql
+SET GLOBAL local_infile = ON;
+```
+
+然后在存放 `customers.csv` 的目录中，带上客户端选项 `--local-infile=1` 进行连接：
+
+```bash
+mysql -u root -p --local-infile=1 shop
+```
+
+```sql
+LOAD DATA LOCAL INFILE 'customers.csv'
+INTO TABLE customers
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+IGNORE 1 LINES
+(id, email, @is_active, created_at)
+SET is_active = (@is_active = 't');
+```
+
+```text
+Query OK, 3 rows affected (0.00 sec)
+Records: 3  Deleted: 0  Skipped: 0  Warnings: 0
+```
+
+`IGNORE 1 LINES` 跳过标题行。该语句把 `is_active` 字段读入变量 `@is_active`，`SET` 子句为 `t` 存储 1，为 `f` 存储 0。`id` 值按原样加载。加载完成后，请用 `SET GLOBAL local_infile = OFF;` 把 `local_infile` 重新关闭。之后 MySQL 会从已加载的最大 `id` 之上继续 `AUTO_INCREMENT`，所以下一个插入的行得到 `id` 4，您不需要重置序列。
+
+**6. 检查两边的行数。** 在 PostgreSQL 中：
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
+ count 
+-------
+     3
+(1 row)
+```
+
+在 MySQL 中：
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
++----------+
+| COUNT(*) |
++----------+
+|        3 |
++----------+
+1 row in set (0.00 sec)
+```
+
+对于真实的迁移，请对每张表重复第 2 到第 6 步，并先加载父表，再加载外键引用它们的表。`LOCAL` 加载不会因为某一行违反外键而停止。它会跳过该行，把它计入 `Skipped`，并发出警告 1452，所以请检查 `Skipped` 是否为 0，不为 0 时运行 `SHOW WARNINGS`。
 
 ## 数据类型映射 {#data-type-mapping}
 
