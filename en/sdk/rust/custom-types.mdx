@@ -59,6 +59,126 @@ A server-side type can also declare a separate `from_binary` encode for a binary
 `custom_type!` does not generate either function, and this crate always registers its extensions at VEF Protocol 3, so a type built with it never reaches that mechanism: `encode` keeps getting a binary-charset value unchanged, as its raw bytes, whatever the server version.
 </Warning>
 
+<Info>
+**Changed in 0.0.9-dev.** Give `max_persisted_length` instead of
+`persisted_length` and `custom_type!` declares a variable-length type: each
+stored value takes only the bytes `encode` returns for it, from 1 byte up to
+`max_persisted_length`, rather than one fixed footprint every value must match.
+Use it for a type whose values genuinely differ in size, such as a short label
+or a list, where a fixed length would waste space on the smallest values.
+
+A variable-length type needs a server that supports VEF Protocol 5
+(VillageSQL 0.0.8 or later); on an older server the extension fails to install,
+with an error naming the protocol it needs. It does not accept binary input
+either: raising the protocol to 5 makes the server require a `from_binary`
+handler before it will accept a binary-charset value — a hex-string literal
+such as `x'6869'`, or a copy from a `VARBINARY` column — and `custom_type!`
+has no `from_binary:` key to supply one. The same statement still works for a
+column of a fixed-length `custom_type!`, which requires only Protocol 3 on its
+own.
+
+`tag` below is a short label, 1 to 64 bytes of UTF-8:
+
+```rust
+use std::cmp::Ordering;
+use villagesql::{InValue, VdfReturn};
+
+const MAX_BYTES: i64 = 64;
+
+fn tag_encode(s: &str) -> Result<Vec<u8>, String> {
+    if s.is_empty() || i64::try_from(s.len()).unwrap_or(i64::MAX) > MAX_BYTES {
+        return Err(format!("tag: must be 1 to {MAX_BYTES} bytes, got {}", s.len()));
+    }
+    Ok(s.as_bytes().to_vec())
+}
+
+fn tag_decode(b: &[u8]) -> Result<String, String> {
+    String::from_utf8(b.to_vec()).map_err(|e| e.to_string())
+}
+
+fn tag_compare(a: &[u8], b: &[u8]) -> Ordering {
+    a.cmp(b)
+}
+
+fn tag_size_impl(args: &[InValue]) -> VdfReturn {
+    match args.first() {
+        Some(InValue::Custom(bytes)) => VdfReturn::int(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+        _ => VdfReturn::null(),
+    }
+}
+
+villagesql::extension! {
+    funcs: [
+        villagesql::func!(tag_size_impl, "tag_size",
+            [villagesql::custom!("tag")] -> villagesql::Type::Int,
+            deterministic: true),
+    ],
+    types: [
+        villagesql::custom_type!(
+            type_name: "tag",
+            max_persisted_length: MAX_BYTES,
+            max_decode_buffer_length: MAX_BYTES,
+            encode: tag_encode,
+            decode: tag_decode,
+            compare: tag_compare,
+            default: "-",
+        ),
+    ]
+}
+```
+
+`'hi'` takes 2 stored bytes and `'hello'` takes 5 — each value stores only its
+own length, rather than every row paying for the longest possible one
+(`live query, 2026-12-01`):
+
+```sql
+INSTALL EXTENSION vsql_varlen;
+SELECT tag_size('hi') AS hi, tag_size('hello') AS hello;
+```
+
+```
+hi	hello
+2	5
+```
+
+A column holds values of different sizes the same way:
+
+```sql
+CREATE TABLE t1 (id INT, t tag);
+INSERT INTO t1 VALUES (1, 'banana'), (2, 'fig'), (3, 'apple'), (4, 'kiwi');
+SELECT id, t, tag_size(t) AS bytes FROM t1 ORDER BY id;
+```
+
+```
+id	t	bytes
+1	banana	6
+2	fig	3
+3	apple	5
+4	kiwi	4
+```
+
+A value with no bytes, or more than `max_persisted_length`, fails `encode` and
+is rejected the same way a fixed-length type rejects a bad value — by the
+server's generic invalid-value message, naming the column and row (`live
+query, 2026-12-01`, against `vsql_varlen` installed on
+`8.4.11-villagesql-0.0.9-dev-b6d0e56480b`, where `max_persisted_length` is
+64):
+
+```sql
+INSERT INTO t1 VALUES (6, '');
+```
+
+```
+ERROR 1366 (HY000) at line 1: Incorrect tag value: '' for column 't' at row 1
+```
+
+Give the type a default the same way as a fixed-length type (`default` or
+`intrinsic_default_fn`), except the encoded result only has to be between 1
+and `max_persisted_length` bytes, rather than exactly `persisted_length`.
+
+**Source:** `examples/vsql_varlen` in the [Rust SDK repo](https://github.com/villagesql/vsql-rust-sdk/tree/main/examples/vsql_varlen).
+</Info>
+
 ## Receiving and returning binary values
 
 Functions that take or return a custom type work with raw bytes.
