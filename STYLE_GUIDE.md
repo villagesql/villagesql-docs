@@ -205,11 +205,13 @@ description: "One sentence, ~140–160 characters, stating what the page is for.
 ---
 ```
 
-**Guides** (`guides/`) may also set:
+**Guides** (`guides/`) and **server pages** (`en/8.4/`, `en/9.7/`, and their
+translations) may also set `sidebarTitle`, shown in the nav when the full
+title is long. Guides may also set `keywords`:
 
 ```yaml
-sidebarTitle: "Short title"   # shown in the nav when the full title is long
-keywords: "comma, separated, search terms"
+sidebarTitle: "Short title"
+keywords: "comma, separated, search terms"   # guides only
 ```
 
 **Extension, SDK, and server pages** (under `en/extensions/`, `en/sdk/`, `en/8.4/`, and `en/9.7/`) **must** declare an audience:
