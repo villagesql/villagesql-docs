@@ -1,7 +1,7 @@
 ---
-title: "PostgreSQL から MySQL への変換: 移行ガイド"
+title: "PostgreSQL から MySQL への変換: 方法と実例"
 sidebarTitle: "PostgreSQL からの移行"
-description: "PostgreSQL データベースを MySQL に移行する方法: データ型の対応、AUTO_INCREMENT とシーケンスの比較、SQL 方言の違い、そして避けるべき移行の落とし穴。"
+description: "pg_dump、CSV エクスポート、LOAD DATA で PostgreSQL データベースを MySQL に変換するか、Debezium で両者を同期させます。型の対応表と、1 つのテーブルを最初から最後まで移す実例を含みます。"
 keywords: "postgresql to mysql migration, postgres to mysql, mysql vs postgresql differences, mysql auto_increment vs sequence, mysql migration guide, convert postgresql schema to mysql, mysql dialect differences, convert postgresql to mysql, postgresql to mysql converter, convert postgres to mysql, migrate data from postgres to mysql, migrate postgres database to mysql"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-PostgreSQL と MySQL は ANSI SQL の構文を共有していますが、移行にあたってデータ型、デフォルトの動作、SQL 方言の違いに注意深く向き合う必要があるほどには分岐しています。作業の大部分は、スキーマの変換と、PostgreSQL 固有の機能に依存するクエリの修正です。
+PostgreSQL データベースを MySQL に変換するには、`pg_dump -s` でスキーマをエクスポートし、それを MySQL 向けに変換し、各テーブルのデータを CSV としてエクスポートし、その CSV を `LOAD DATA LOCAL INFILE` でロードします。移行の間も PostgreSQL データベースを稼働させておく必要がある場合は、代わりに Debezium でその変更を MySQL にストリーミングします。あらゆるスキーマを正しく変換するツールはないため、データ型と PostgreSQL 固有のクエリは手作業で修正することになります。この手作業が作業の大部分であり、以下のセクションで扱います。型の対応、方言の違い、そして 1 つのテーブルを最初から最後まで移す[実例](#worked-example-convert-one-table)です。
 
 このガイドは PostgreSQL から MySQL への移行を扱います。これは、[VillageSQL](https://villagesql.com/install) のような MySQL 互換サーバーへ移るときの一般的な方向です。VillageSQL は、PostgreSQL スタイルの拡張機能フレームワークを上に加えた、オープンソースの MySQL のドロップイン代替です。そのフレームワークがあるからこそ、このガイドにはスキーマとデータだけでなく、PostgreSQL の拡張機能の行き先もあります。後述の[拡張機能を持ち込む](#bringing-your-extensions)を参照してください。逆方向にデータを移す場合でも、以下の型の対応と方言の違いは逆向きに当てはまりますが、移行ツールのセクションは当てはまりません。
 
@@ -25,14 +25,155 @@ PostgreSQL と MySQL は ANSI SQL の構文を共有していますが、移行�
 ```bash
 # Schema only, plain SQL text
 pg_dump -s -f schema.sql mydb
-
-# Data only, as INSERT statements (portable, but slower to load than COPY)
-pg_dump -a --inserts -f data.sql mydb
 ```
 
-`pg_dump` のスキーマ出力は PostgreSQL の構文 (`SERIAL`、`BOOLEAN`、PostgreSQL 固有の `CREATE TABLE` 句) を使うため、MySQL に対して実行する前に、後述の型の対応表を使ってスキーマファイルを手作業で変換する必要があります。この変換をあらゆるケースで自動的かつ正しく行うツールはありません。これをほとんどの移行のデフォルトの道として扱ってください。
+`pg_dump` のスキーマ出力は PostgreSQL の構文 (`SERIAL`、`BOOLEAN`、PostgreSQL 固有の `CREATE TABLE` 句) を使うため、MySQL に対して実行する前に、後述の型の対応表を使ってスキーマファイルを手作業で変換する必要があります。
 
 **JDBC シンクコネクタを使った Debezium** ([debezium.io](https://debezium.io)、Apache-2.0 ライセンス、活発に保守されている) は、PostgreSQL の先行書き込みログを読み、Kafka Connect を通じて変更を MySQL にストリーミングし、一回限りのコピーではなく継続的なレプリケーションを提供します。移行中に移行元データベースを稼働させ書き込み可能にしておく必要があるとき、または切り替えではなく継続的な同期が必要なときには、これが正しいツールです。稼働中の Kafka と Kafka Connect のクラスタが必要で、これは一回限りの移行に必要な以上のインフラです。単一の切り替えには、代わりに `pg_dump` を使ってください。
+
+## 実例: 1 つのテーブルを変換する {#worked-example-convert-one-table}
+
+この例では、`pg_dump`、CSV ファイル、および `LOAD DATA LOCAL INFILE` を使って、小さな `customers` テーブルを PostgreSQL 16 から MySQL 8.4 に移します。このテーブルには、最もよく注意が必要になる 4 つの列型、`SERIAL`、`BOOLEAN`、`TIMESTAMP`、`TEXT` があります。
+
+**1. PostgreSQL の移行元テーブル** (データベース `shop`):
+
+```sql
+CREATE TABLE customers (
+    id         SERIAL PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+INSERT INTO customers (email, is_active, created_at) VALUES
+    ('ana@example.com',  true,  '2026-01-15 09:30:00'),
+    ('ben@example.com',  false, '2026-02-03 14:05:00'),
+    ('cleo@example.com', true,  '2026-03-21 18:45:00');
+```
+
+**2. テーブルのスキーマをダンプします。** `pg_dump` を `-s` (スキーマのみ) と `-t` (1 つのテーブル) を付けて実行します。
+
+```bash
+pg_dump -s -t customers shop
+```
+
+以下は、出力のうちテーブルを記述するステートメントです。完全な出力には PostgreSQL の設定、コメント、所有権のステートメントも含まれますが、MySQL には必要ありません。
+
+```sql
+CREATE TABLE public.customers (
+    id integer NOT NULL,
+    email text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE public.customers_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.customers_id_seq OWNED BY public.customers.id;
+
+ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('public.customers_id_seq'::regclass);
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+```
+
+`pg_dump` は、`SERIAL` 列を、`integer` 列、シーケンス、および `nextval()` を呼び出すデフォルトとして書き出します。MySQL では、この 3 つすべてが 1 つの `AUTO_INCREMENT` 列になります。
+
+**3. テーブルを MySQL 向けに変換します。** MySQL でデータベース `shop` を作成し、その中で次のステートメントを実行します。
+
+```sql
+CREATE TABLE customers (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+それぞれの変更は[型の対応表](#data-type-mapping)に基づいています。`SERIAL` は `INT AUTO_INCREMENT` に、`BOOLEAN` は `TINYINT(1)` に、`timestamp without time zone` は `DATETIME` になります。`DATETIME` もタイムゾーンを保存しません。デフォルトの `now()` は `CURRENT_TIMESTAMP` になります。MySQL 8.4 はテーブルを作成し、`TINYINT(1)` の `(1)` のために、警告を 1 つ、1681 `Integer display width is deprecated and will be removed in a future release.` を返します。
+
+**4. PostgreSQL からデータを CSV としてエクスポートします。** `psql` のコマンド `\copy` は、`psql` が動作しているマシン上にファイルを書き出すため、データベースサーバー上のファイルアクセスを必要としません。
+
+```bash
+psql -d shop -c "\copy customers TO 'customers.csv' CSV HEADER"
+```
+
+```text
+COPY 3
+```
+
+ファイルにはヘッダー行があり、PostgreSQL は各 `BOOLEAN` 値を `t` または `f` として書き出します。
+
+```text
+id,email,is_active,created_at
+1,ana@example.com,t,2026-01-15 09:30:00
+2,ben@example.com,f,2026-02-03 14:05:00
+3,cleo@example.com,t,2026-03-21 18:45:00
+```
+
+**5. CSV を MySQL にロードします。** `LOAD DATA LOCAL INFILE` はクライアントマシンからファイルを読み取り、サーバーとクライアントの両方がそれを許可していなければなりません。サーバー変数 `local_infile` はデフォルトで `OFF` です。これをオンにするまで、ロードは `ERROR 3948 (42000): Loading local data is disabled; this must be enabled on both the client and server sides` で失敗します。root のような、`SYSTEM_VARIABLES_ADMIN` 権限を持つユーザーとしてオンにします。
+
+```sql
+SET GLOBAL local_infile = ON;
+```
+
+次に、`customers.csv` があるディレクトリから、クライアントオプション `--local-infile=1` を付けて接続します。
+
+```bash
+mysql -u root -p --local-infile=1 shop
+```
+
+```sql
+LOAD DATA LOCAL INFILE 'customers.csv'
+INTO TABLE customers
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+IGNORE 1 LINES
+(id, email, @is_active, created_at)
+SET is_active = (@is_active = 't');
+```
+
+```text
+Query OK, 3 rows affected (0.00 sec)
+Records: 3  Deleted: 0  Skipped: 0  Warnings: 0
+```
+
+`IGNORE 1 LINES` はヘッダー行を飛ばします。このステートメントは `is_active` フィールドを変数 `@is_active` に読み込み、`SET` 句が `t` に対して 1、`f` に対して 0 を格納します。`id` の値はそのままロードされます。ロードが終わったら、`SET GLOBAL local_infile = OFF;` で `local_infile` を再びオフにします。その後 MySQL は、ロードされた最大の `id` より上から `AUTO_INCREMENT` を続けるため、次に挿入される行の `id` は 4 になり、シーケンスをリセットする必要はありません。
+
+**6. 両側で行数を確認します。** PostgreSQL では:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
+ count 
+-------
+     3
+(1 row)
+```
+
+MySQL では:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
++----------+
+| COUNT(*) |
++----------+
+|        3 |
++----------+
+1 row in set (0.00 sec)
+```
+
+実際の移行では、テーブルごとに手順 2 から 6 を繰り返し、親テーブルを、外部キーでそれを参照するテーブルより先にロードします。`LOCAL` のロードは、外部キーに違反する行で停止しません。その行を飛ばし、`Skipped` に数え、警告 1452 を発生させます。そのため、`Skipped` が 0 であることを確認し、0 でないときは `SHOW WARNINGS` を実行してください。
 
 ## データ型の対応 {#data-type-mapping}
 

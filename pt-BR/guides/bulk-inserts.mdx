@@ -1,7 +1,7 @@
 ---
-title: "Inserções em Massa no MySQL"
+title: "Inserção em Massa no MySQL: INSERT de Várias Linhas, LOAD DATA e Tamanho do Lote"
 sidebarTitle: "Inserindo em Massa"
-description: "Como inserir grandes quantidades de dados no MySQL com eficiência: INSERT de várias linhas, LOAD DATA INFILE, INSERT...SELECT, desabilitação de chaves e agrupamento em transações para desempenho."
+description: "O MySQL não tem uma instrução BULK INSERT. Use INSERT de várias linhas, LOAD DATA INFILE ou agrupamento em lotes no cliente, e dimensione cada lote para caber em max_allowed_packet."
 keywords: "mysql bulk insert, mysql load data infile, mysql batch insert, mysql fast insert, mysql import csv, mysql bulk load performance"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-Inserir linhas uma de cada vez é a forma mais rápida de deixar uma importação grande lenta. O MySQL processa cada `INSERT` de uma única linha como um commit de transação completo — analisar, planejar, executar, fsync. Em escala, essa sobrecarga por linha domina. Veja como evitá-la.
+O MySQL não tem uma instrução `BULK INSERT`. O servidor a rejeita como um erro de sintaxe:
+
+```sql
+BULK INSERT products FROM '/tmp/products.csv';
+```
+
+```text
+ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'BULK INSERT products FROM '/tmp/products.csv'' at line 1
+```
+
+Para carregar muitas linhas de uma vez, use um `INSERT` de várias linhas, `LOAD DATA INFILE`, `INSERT ... SELECT` ou lotes de inserções que o cliente envolve em uma única transação. Esta página cobre cada método e como dimensionar um lote.
+
+Inserir linhas uma de cada vez é a forma mais rápida de deixar uma importação grande lenta. O MySQL processa cada `INSERT` de uma única linha como um commit de transação completo — analisar, planejar, executar, fsync. Em escala, essa sobrecarga por linha domina.
 
 ## INSERT de Várias Linhas {#multi-row-insert}
 
@@ -30,6 +42,38 @@ INSERT INTO products (name, price) VALUES
 
 O tamanho do lote importa. De algumas centenas a alguns milhares de linhas por instrução costuma ser o ideal — lotes maiores aumentam a pressão sobre a memória e estendem a duração da transação. Faça benchmarks para encontrar o ponto ideal para a sua carga de trabalho; 500 a 2000 linhas por lote é um ponto de partida comum.
 
+## Tamanho do Lote e max_allowed_packet {#batch-size-and-max_allowed_packet}
+
+O servidor recusa qualquer instrução maior do que a variável de sistema `max_allowed_packet`, então essa variável define o limite superior de um único `INSERT` de várias linhas. Verifique o valor antes de escolher um tamanho de lote:
+
+```sql
+SHOW VARIABLES LIKE 'max_allowed_packet';
+```
+
+```text
++--------------------+----------+
+| Variable_name      | Value    |
++--------------------+----------+
+| max_allowed_packet | 67108864 |
++--------------------+----------+
+```
+
+O padrão é 64 MB (67108864 bytes). No exemplo abaixo, o limite é definido como 1 MB, e `big_insert.sql` contém um único `INSERT` de 50.000 linhas com 1.183.930 bytes de comprimento:
+
+```sql
+SET GLOBAL max_allowed_packet = 1048576;
+```
+
+```bash
+mysql shop < big_insert.sql
+```
+
+```text
+ERROR 1153 (08S01) at line 1: Got a packet bigger than 'max_allowed_packet' bytes
+```
+
+A instrução falha por inteiro, e a tabela não recebe nenhuma das 50.000 linhas. O servidor também fecha a conexão. Com o mesmo limite de 1 MB, as mesmas linhas são carregadas quando você as divide em duas instruções de 25.000 linhas cada, com cerca de 590 KB cada. Meça um lote em bytes, não em linhas, e mantenha cada instrução abaixo de `max_allowed_packet`. Quando terminar o teste, volte o limite ao padrão com `SET GLOBAL max_allowed_packet = 67108864;`.
+
 ## Agrupamento em Transações {#transaction-batching}
 
 Envolver muitos INSERTs em uma única transação evita a sobrecarga de commit por instrução:
@@ -49,7 +93,7 @@ Combine isso com o INSERT de várias linhas: agrupe as linhas em grupos de 500 a
 
 ## LOAD DATA INFILE {#load-data-infile}
 
-Para importações grandes de CSV, `LOAD DATA INFILE` é a opção nativa mais rápida do MySQL — significativamente mais rápida do que INSERTs agrupados, porque evita a análise do SQL para cada linha.
+Para importações grandes de CSV, `LOAD DATA LOCAL INFILE` é a opção nativa mais rápida do MySQL. Na execução medida em [Comparação de Desempenho](#performance-comparison), ele carregou 100.000 linhas em 0,17 s, contra 0,26 s para INSERTs de várias linhas com 1000 linhas cada.
 
 ```sql
 LOAD DATA INFILE '/var/lib/mysql-files/products.csv'
@@ -121,17 +165,19 @@ SET unique_checks = 0;
 SET unique_checks = 1;
 ```
 
-Reabilite essas opções imediatamente após a carga. Desabilitar `unique_checks` em dados que de fato têm duplicatas produz um índice corrompido.
+Reabilite essas opções imediatamente após a carga. Desative `unique_checks` somente quando tiver certeza de que os dados não têm chaves duplicadas, como o manual do MySQL recomenda para cargas em massa no InnoDB.
 
 ## Comparação de Desempenho {#performance-comparison}
 
-| Método | Velocidade relativa | Melhor para |
+Os tempos abaixo vêm de uma única execução em um único contêiner Docker (VillageSQL 0.0.8, MySQL 8.4.11, configurações padrão), carregando 100.000 linhas de duas colunas em uma tabela InnoDB vazia com uma chave primária `AUTO_INCREMENT`. O cliente rodou no mesmo contêiner.
+
+| Método | Tempo para 100.000 linhas | Melhor para |
 |:-------|:--------------|:---------|
-| INSERT de uma linha (auto-commit) | O mais lento | Volumes pequenos, uso interativo |
-| INSERT de uma linha (agrupado em transação) | 2 a 5× mais rápido | Volumes moderados |
-| INSERT de várias linhas | 5 a 20× mais rápido | A maioria das cargas em massa |
-| LOAD DATA INFILE | O mais rápido (muitas vezes 10 a 100× mais rápido do que uma linha por vez) | Importações grandes de CSV |
-| INSERT...SELECT | Rápido (cópia no lado do servidor) | Cópias de tabela para tabela |
+| INSERT de uma linha (auto-commit) | 49,20 s | Volumes pequenos, uso interativo |
+| INSERT de uma linha (agrupado em transação) | 2,67 s | Volumes moderados |
+| INSERT de várias linhas, 1000 linhas por instrução | 0,26 s | A maioria das cargas em massa |
+| LOAD DATA LOCAL INFILE | 0,17 s | Importações grandes de CSV |
+| INSERT...SELECT a partir de uma tabela de preparação | 0,17 s | Cópias de tabela para tabela |
 
 Os números exatos dependem muito do tamanho das linhas, dos índices, do hardware e da configuração. Faça benchmarks do seu caso específico.
 
@@ -156,7 +202,6 @@ Não. Os triggers disparam para cada linha afetada, incluindo as carregadas por 
 | `ERROR 1290: The MySQL server is running with the --secure-file-priv option` | Mova o arquivo para o diretório mostrado por `SHOW VARIABLES LIKE 'secure_file_priv'`, ou use `LOAD DATA LOCAL INFILE` |
 | `ERROR 3948: Loading local data is disabled` | Habilite com `SET GLOBAL local_infile = 1` no servidor e `--local-infile=1` no cliente |
 | A inserção em massa continua lenta depois de agrupar | Verifique se `autocommit` está ON — cada instrução faz commit individualmente; envolva em blocos explícitos `BEGIN...COMMIT` |
-| Erros de chave duplicada em dados sabidamente limpos depois de desabilitar `unique_checks` | `unique_checks = 0` não valida a unicidade durante a carga, mas corrompe o índice se existirem duplicatas — sempre valide antes |
 | `LOAD DATA` analisa as linhas incorretamente | Verifique se `FIELDS TERMINATED BY`, `ENCLOSED BY` e `LINES TERMINATED BY` correspondem ao formato real do seu arquivo; use `SHOW WARNINGS` depois da carga |
 
 Essas técnicas de carga funcionam sem alterações no [VillageSQL](https://villagesql.com/install), um substituto direto do MySQL com extensões.

@@ -1,7 +1,7 @@
 ---
-title: "MySQL での列の暗号化"
+title: "AES_ENCRYPT による MySQL の列の暗号化: デフォルトの ECB ではなく CBC を使う"
 sidebarTitle: "列の暗号化"
-description: "MySQL で機密性の高い列データを暗号化する方法: MySQL の AES_ENCRYPT が安全でないデフォルトのモードを使う理由、および VillageSQL の encrypt() がそれを自動的に修正する仕組み。"
+description: "AES_ENCRYPT で MySQL の個々の列を暗号化し、デフォルトの ECB モードが繰り返される値を漏らす理由を確認し、ランダムな IV を使った CBC を手作業または VillageSQL の encrypt() で使います。"
 keywords: "mysql encrypt column, mysql AES_ENCRYPT secure, mysql column encryption, mysql encrypt PII, mysql aes cbc iv, mysql encrypt decrypt data"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL には `AES_ENCRYPT()` が組み込まれています。問題は、そのデフォルトのモードである `aes-128-ecb` が安全でないことです。ECB 暗号化は決定的です。同じ平文を同じ鍵で暗号化すると、常に同じ暗号文が生成されます。暗号化された列を見た攻撃者は、鍵を知らなくても繰り返される値を見つけられます。VillageSQL の `encrypt()` はランダムな IV を使った CBC モードを自動的に使うため、同一の入力でも毎回異なる出力が生成されます。
+MySQL で列を安全に暗号化するには、`block_encryption_mode` を `aes-256-cbc` に設定し、各値を `AES_ENCRYPT(value, key, iv)` と、`RANDOM_BYTES(16)` で得たランダムな 16 バイトの IV で暗号化し、暗号文と IV を `VARBINARY` 列に格納します。この設定がない場合、`AES_ENCRYPT(value, key)` はデフォルトのモードである `aes-128-ecb` を使いますが、これは実際のデータには安全ではありません。ECB 暗号化は決定的です。同じ平文を同じ鍵で暗号化すると、常に同じ暗号文が生成されます。暗号化された列を見た攻撃者は、鍵を知らなくても繰り返される値を見つけられます。VillageSQL の `encrypt()` はランダムな IV を使った CBC モードを自動的に使うため、同一の入力でも毎回異なる出力が生成されます。
+
+## 列の暗号化、テーブルスペースの暗号化、TLS {#column-encryption-tablespace-encryption-and-tls}
+
+MySQL は 3 つの場所でデータを暗号化できます。
+
+| 種類 | 保護するもの |
+|:---|:---|
+| 列の暗号化（このページ） | 選んだ列の値。テーブルを読めても鍵を持たないユーザーには、暗号文しか見えません。 |
+| テーブルスペースの暗号化 | ディスク上の InnoDB テーブルファイル。サーバーにキーリングがロードされている必要があります。 |
+| TLS | クライアントとサーバーの間の通信。 |
+
+TLS 接続については [MySQL のセキュリティ強化](/ja/guides/security-hardening)で説明しています。
 
 ## MySQL のデフォルト: ECB モード {#the-mysql-default-ecb-mode}
 
@@ -81,7 +93,24 @@ IV 列も、クエリ内の IV パラメータも不要です。同じ SSN を�
 
 ### 何を格納するか {#what-to-store}
 
-`VARBINARY` 列は、暗号文と、その前に付加された IV（16 バイト）を保持します。PKCS7 パディングは、平文の長さがすでに 16 のちょうど倍数であるとき、常に完全な AES ブロック 1 つ分（16 バイト）を追加します。パディングが 0 バイトになることはありません。したがって安全な計算式は、平文の長さ + 合計 32 バイト（IV に 16、パディングに最大 16）です。余裕を持って列のサイズを決めてください。
+`VARBINARY` 列は、暗号文と、その前に付加された IV（16 バイト）を保持します。PKCS7 パディングは、平文の長さがすでに 16 のちょうど倍数であるとき、常に完全な AES ブロック 1 つ分（16 バイト）を追加します。パディングが 0 バイトになることはありません。したがって安全な計算式は、平文の長さ + 合計 32 バイト（IV に 16、パディングに最大 16）です。`LENGTH()` は、15、16、17 バイトの平文について格納されるサイズを示します。
+
+```sql
+SET @key = 'my-32-byte-key-for-aes-256-here!';
+SELECT LENGTH(encrypt(REPEAT('x', 15), @key, 'aes-256')) AS len_15,
+       LENGTH(encrypt(REPEAT('x', 16), @key, 'aes-256')) AS len_16,
+       LENGTH(encrypt(REPEAT('x', 17), @key, 'aes-256')) AS len_17;
+```
+
+```
++--------+--------+--------+
+| len_15 | len_16 | len_17 |
++--------+--------+--------+
+|     32 |     48 |     48 |
++--------+--------+--------+
+```
+
+余裕を持って列のサイズを決めてください。
 
 ```sql
 -- For strings up to ~200 chars: VARBINARY(255) is sufficient
