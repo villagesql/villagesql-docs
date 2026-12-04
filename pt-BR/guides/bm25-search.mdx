@@ -1,0 +1,346 @@
+---
+title: "Busca de Texto Completo Classificada no MySQL com BM25"
+sidebarTitle: "Busca Classificada com BM25"
+description: "Como classificar linhas do MySQL por relevância para uma consulta de busca com BM25, usando a extensão vsql_textsearch do VillageSQL: uma coluna DOC, um índice bm25, filtros e os formatos de consulta que funcionam."
+keywords: "mysql bm25, mysql ranked search, mysql relevance ranking, mysql full-text search ranking, mysql search engine, vsql_textsearch, bm25 index mysql"
+---
+
+import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
+
+<VillagesqlBanner />
+
+<Note>
+  Este guia requer um servidor VillageSQL compilado a partir do branch `main`,
+  como descreve [Compilar a partir do código-fonte](/en/8.4/dev/source). A
+  versão 0.0.8 não tem a interface de varredura de índice que a
+  `vsql_textsearch` usa.
+</Note>
+
+A caixa de busca de uma central de ajuda recebe algumas palavras, como
+`reset password`, e precisa colocar o artigo mais útil em primeiro lugar.
+`LIKE '%password%'` lê todas as linhas e não classifica nada. A extensão
+`vsql_textsearch` adiciona um índice `bm25` que classifica as linhas com BM25,
+a função de classificação que o Lucene usa, e retorna primeiro as melhores
+correspondências. Este guia cria uma pequena tabela de artigos de ajuda, faz
+buscas nela e restringe os resultados com filtros.
+
+## Antes de começar {#before-you-start}
+
+A `vsql_textsearch` usa recursos em versão prévia, então ative-os primeiro.
+Isto tem efeito imediato:
+
+```sql
+SET PERSIST vsql_allow_preview_extensions = ON;
+```
+
+A extensão não vem com o servidor. Compile-a como descreve a
+[página da vsql_textsearch](/en/extensions/vsql-textsearch#install) e, em
+seguida, instale-a:
+
+```sql
+INSTALL EXTENSION vsql_textsearch;
+```
+
+## Crie uma tabela pesquisável {#create-a-table-you-can-search}
+
+A extensão indexa texto em um tipo de coluna próprio, `DOC(n)`, que armazena
+até `n` bytes de texto UTF-8, com `n` de 1 a 16303. Uma coluna `VARCHAR` ou
+`TEXT` não aceita um índice `bm25`. Escolha `n` próximo do tamanho do seu
+documento mais longo, porque cada valor ocupa um registro completo de `n + 2` bytes.
+
+Crie a tabela e crie o índice enquanto a tabela ainda está vazia:
+
+```sql
+CREATE DATABASE helpdesk;
+USE helpdesk;
+
+CREATE TABLE articles (
+  id    INT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  body  DOC(2000)
+);
+
+CREATE INDEX idx_articles_body ON articles (body)
+  USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english');
+```
+
+<Warning>
+  Não execute `CREATE INDEX` em uma tabela que já tem linhas. Isso derruba o
+  servidor com uma asserção do InnoDB. Para indexar linhas que você já tem,
+  consulte [Indexe texto que você já tem](#index-text-you-already-have).
+</Warning>
+
+O analisador `english` converte o texto para minúsculas, descarta palavras
+comuns do inglês, como `the` e `to`, e reduz cada palavra ao seu radical, de
+modo que `resetting` e `reset` correspondem entre si.
+
+## Carregue os artigos {#load-the-articles}
+
+```sql
+INSERT INTO articles VALUES
+  (1, 'Reset a forgotten password',
+      'To reset your password, open the sign-in page and choose Forgot password. We email you a reset link that expires after one hour.'),
+  (2, 'Change your email address',
+      'Open account settings and enter the new email address. We send a confirmation link to the new address before the change takes effect.'),
+  (3, 'Two-factor authentication',
+      'Turn on two-factor authentication in account settings. After you enter your password, the sign-in page asks for a code from your authenticator app.'),
+  (4, 'Export your data',
+      'Account owners can export every project as a CSV file from the billing and data page. Large exports arrive by email as a download link.'),
+  (5, 'Locked out after too many attempts',
+      'After five failed password attempts, the account locks for fifteen minutes. Wait, then sign in again, or reset your password to unlock it at once.'),
+  (6, 'Update billing details',
+      'Change the card on file from the billing page. Invoices are emailed to the billing contact on the first day of each month.');
+```
+
+## Busque e classifique {#search-and-rank}
+
+Ordene por `bm25_distance` e informe um `LIMIT`. O índice atende à consulta e
+retorna primeiro as melhores correspondências:
+
+```sql
+SELECT id, title, bm25_distance(body, 'reset password') AS score
+FROM articles
+ORDER BY bm25_distance(body, 'reset password')
+LIMIT 3;
+```
+
+```
++----+------------------------------------+---------------------+
+| id | title                              | score               |
++----+------------------------------------+---------------------+
+|  1 | Reset a forgotten password         | -2.3688040718940173 |
+|  5 | Locked out after too many attempts | -2.0332278509241264 |
+|  3 | Two-factor authentication          | -0.6931471805599453 |
++----+------------------------------------+---------------------+
+```
+
+`bm25_distance` é a pontuação BM25 com o sinal invertido, então um valor menor
+é uma correspondência melhor, e a ordem crescente coloca a melhor
+correspondência em primeiro lugar. O texto de busca corresponde a uma linha
+que tenha qualquer uma das suas palavras. O artigo 3 menciona `password` uma
+vez e não menciona `reset`, por isso fica em último lugar. Quando nenhuma
+linha tem qualquer uma das palavras, a consulta retorna um resultado vazio.
+
+O `EXPLAIN` mostra que o índice `bm25` atende à consulta:
+
+```sql
+EXPLAIN SELECT id FROM articles
+ORDER BY bm25_distance(body, 'reset password')
+LIMIT 3;
+```
+
+```
++----+-------------+----------+------------+----------+---------------+-------------------+---------+------+------+----------+----------------------+
+| id | select_type | table    | partitions | type     | possible_keys | key               | key_len | ref  | rows | filtered | Extra                |
++----+-------------+----------+------------+----------+---------------+-------------------+---------+------+------+----------+----------------------+
+|  1 | SIMPLE      | articles | NULL       | knn_scan | NULL          | idx_articles_body | 2013    | NULL |    3 |   100.00 | Knn_hints: limit = 3 |
++----+-------------+----------+------------+----------+---------------+-------------------+---------+------+------+----------+----------------------+
+```
+
+## Exija, exclua e busque frases {#require-exclude-and-match-phrases}
+
+Para restringir os resultados, passe um filtro com
+`bm25_query(search_text, filter)`. A varredura retorna apenas as linhas que
+correspondem ao filtro, ainda classificadas pelo texto de busca, de modo que o
+`LIMIT` conta as linhas correspondentes. Coloque a consulta primeiro em uma
+variável de usuário, porque `bm25_distance` só a aceita a partir de uma
+variável de usuário ou de um parâmetro de prepared statement:
+
+```sql
+SET @q = bm25_query('reset password', 'email');
+
+SELECT id, title, bm25_distance(body, @q) AS score
+FROM articles
+ORDER BY bm25_distance(body, @q)
+LIMIT 3;
+```
+
+```
++----+----------------------------+---------------------+
+| id | title                      | score               |
++----+----------------------------+---------------------+
+|  1 | Reset a forgotten password | -2.3688040718940173 |
++----+----------------------------+---------------------+
+```
+
+O filtro usa operadores como os do `tsquery` do PostgreSQL:
+
+- `email` corresponde a uma linha que contém `email`.
+- `reset password` corresponde a uma linha que contém as duas palavras, porque um espaço significa AND.
+- `email | code` corresponde a uma linha que contém qualquer uma das duas palavras.
+- `!code` corresponde a uma linha que não contém `code`.
+- `"reset link"` corresponde a uma linha que contém a frase.
+- `auth*` corresponde a uma linha que contém uma palavra que começa com `auth`.
+
+Para excluir os artigos sobre códigos do autenticador:
+
+```sql
+SET @q = bm25_query('password', '!code');
+
+SELECT id, title
+FROM articles
+ORDER BY bm25_distance(body, @q)
+LIMIT 3;
+```
+
+```
++----+------------------------------------+
+| id | title                              |
++----+------------------------------------+
+|  5 | Locked out after too many attempts |
+|  1 | Reset a forgotten password         |
++----+------------------------------------+
+```
+
+Para exigir todas as palavras da busca, repita as palavras no filtro:
+
+```sql
+SET @q = bm25_query('reset password', 'reset password');
+
+SELECT id, title
+FROM articles
+ORDER BY bm25_distance(body, @q)
+LIMIT 3;
+```
+
+```
++----+------------------------------------+
+| id | title                              |
++----+------------------------------------+
+|  1 | Reset a forgotten password         |
+|  5 | Locked out after too many attempts |
++----+------------------------------------+
+```
+
+## Mantenha o índice atualizado {#keep-the-index-current}
+
+`INSERT`, `UPDATE` e `DELETE` mantêm o índice atualizado, então uma busca
+enxerga um artigo alterado sem reconstrução:
+
+```sql
+UPDATE articles
+SET body = 'Change the card on file from the billing page. Invoices are emailed to the billing contact on the first day of each month. To cancel, choose Cancel plan on the same page.'
+WHERE id = 6;
+
+SELECT id, title
+FROM articles
+ORDER BY bm25_distance(body, 'cancel plan')
+LIMIT 3;
+```
+
+```
++----+------------------------+
+| id | title                  |
++----+------------------------+
+|  6 | Update billing details |
++----+------------------------+
+```
+
+## Indexe texto que você já tem {#index-text-you-already-have}
+
+Quando os seus artigos já estão em uma tabela com uma coluna `TEXT`, crie uma
+nova tabela com uma coluna `DOC`, indexe-a enquanto está vazia e copie as
+linhas para ela com `INSERT ... SELECT`:
+
+```sql
+CREATE TABLE old_articles (
+  id    INT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  body  TEXT
+);
+INSERT INTO old_articles VALUES
+  (1, 'Cancel a subscription',
+      'Cancel your subscription from the billing page. Your plan stays active until the end of the billing period.');
+
+CREATE TABLE articles_search (
+  id    INT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  body  DOC(2000)
+);
+CREATE INDEX idx_search_body ON articles_search (body)
+  USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english');
+
+INSERT INTO articles_search SELECT id, title, body FROM old_articles;
+
+SELECT id, title
+FROM articles_search
+ORDER BY bm25_distance(body, 'cancel subscription')
+LIMIT 3;
+```
+
+```
++----+-----------------------+
+| id | title                 |
++----+-----------------------+
+|  1 | Cancel a subscription |
++----+-----------------------+
+```
+
+Um valor mais longo do que a coluna `DOC` faz a inserção falhar com
+`ERROR 3219 (HY000): DOC: text longer than the column's length`, portanto
+dimensione a coluna para o seu documento mais longo.
+
+O valor que você copia deve ser uma coluna, um literal ou uma variável de
+usuário. Uma expressão como `CONCAT(title, ' ', body)` no `SELECT` falha:
+
+```
+ERROR 3219 (HY000): Incorrect DOC value: cannot implicitly cast string expression. Use explicit conversion for column 'body' at row 1
+```
+
+Para indexar texto calculado, armazene-o primeiro em uma coluna `TEXT` e
+depois copie essa coluna.
+
+## Formatos de consulta a evitar {#query-shapes-to-avoid}
+
+A pontuação precisa das estatísticas da varredura do índice, então
+`bm25_distance` funciona apenas em uma consulta que o índice `bm25` atende:
+`ORDER BY bm25_distance(...)` em ordem crescente, com um `LIMIT`, e o mesmo
+texto de busca em todos os lugares em que `bm25_distance` aparece na consulta.
+Uma consulta sem `LIMIT` falha:
+
+```sql
+SELECT id, title FROM articles ORDER BY bm25_distance(body, 'password');
+```
+
+```
+ERROR 3200 (HY000): VDF error in function 'bm25_distance': bm25_distance() needs the index statistics: use it in a query ordered by bm25_distance() on a bm25-indexed column, with the same query text
+```
+
+Uma cláusula `WHERE` funciona enquanto o índice `bm25` ainda atende à
+consulta. Uma condição de intervalo sobre outro índice, como a chave primária,
+faz o otimizador usar esse índice no lugar do índice `bm25`, e a consulta falha com o
+mesmo erro:
+
+```sql
+SELECT id, title
+FROM articles
+WHERE id < 4
+ORDER BY bm25_distance(body, 'password')
+LIMIT 3;
+```
+
+```
+ERROR 3200 (HY000): VDF error in function 'bm25_distance': bm25_distance() needs the index statistics: use it in a query ordered by bm25_distance() on a bm25-indexed column, with the same query text
+```
+
+Um filtro com erro de sintaxe, como uma aspa não fechada em
+`bm25_query('password', '"reset')`, falha com
+`ERROR 3219 (HY000): InnoDB: Custom type operation failed. See server error log for details.`
+O log de erros do servidor aponta o erro.
+
+## Limpeza {#clean-up}
+
+Remova o banco de dados quando terminar:
+
+```sql
+DROP DATABASE helpdesk;
+```
+
+## Veja também {#see-also}
+
+- [Extensão vsql_textsearch](/en/extensions/vsql-textsearch): as etapas de compilação, as opções do índice e os limites atuais
+- [Busca de texto completo no MySQL](/pt-BR/guides/full-text-search): o índice `FULLTEXT` nativo do MySQL e `MATCH ... AGAINST`
+- [Similaridade de trigramas no MySQL](/pt-BR/guides/trigram-similarity): correspondência de palavras com erros de grafia, o que o BM25 não faz
+- [Como os índices funcionam](/pt-BR/guides/mysql-indexes): os índices B-tree que o MySQL usa para todo o resto
