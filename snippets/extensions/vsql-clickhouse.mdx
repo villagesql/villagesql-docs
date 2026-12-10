@@ -1,0 +1,185 @@
+{/* Body of the extension page, shared by every version slot. The See also
+    list is NOT here: it lives in each generated page under
+    <slot>/extensions/, because a snippet cannot take a property and a
+    relative link fails mint broken-links. Run
+    scripts/gen-extension-pages.py after editing. */}
+
+`vsql_clickhouse` sends ClickHouse SQL to a ClickHouse server from an ordinary
+VillageSQL connection and returns the result as JSON, which `JSON_TABLE()`
+turns into rows. The query runs on ClickHouse and only its result travels
+back, so you can join ClickHouse aggregates with your own tables in one
+statement.
+
+| | |
+|---|---|
+| **Maintainer** | VillageSQL |
+| **Source and full documentation** | [villagesql/vsql-clickhouse](https://github.com/villagesql/vsql-clickhouse) |
+| **License** | GPL-2.0 |
+| **Capability** | Preview |
+
+<Warning>
+  This extension declares preview capabilities, so `vsql_allow_preview_extensions`
+  must be `ON`. Start the server with `--vsql_allow_preview_extensions=ON`, or run
+  `SET PERSIST vsql_allow_preview_extensions = ON`. It also needs VillageSQL
+  0.0.8 or newer.
+</Warning>
+
+## Install
+
+`vsql_clickhouse` is not bundled with the server, so build it from the
+repository first and copy the resulting `vsql_clickhouse.veb` into the
+directory named by the `veb_dir` system variable. The build needs libcurl 7.85
+or newer, and the build instructions are in the
+[repository](https://github.com/villagesql/vsql-clickhouse). Then install it:
+
+```sql
+INSTALL EXTENSION vsql_clickhouse;
+```
+
+Confirm it is there:
+
+```sql
+SELECT EXTENSION_NAME
+FROM INFORMATION_SCHEMA.EXTENSIONS
+WHERE EXTENSION_NAME = 'vsql_clickhouse';
+```
+
+```
++-----------------+
+| EXTENSION_NAME  |
++-----------------+
+| vsql_clickhouse |
++-----------------+
+```
+
+Point it at your ClickHouse server's HTTP interface:
+
+```sql
+SET PERSIST vsql_clickhouse.host = 'clickhouse.internal';
+SET PERSIST vsql_clickhouse.port = 8123;
+SET PERSIST vsql_clickhouse.user = 'analyst';
+```
+
+When the ClickHouse user has a password, store it in the keyring and name the
+entry in `vsql_clickhouse.password_keyring_id`. The repository's
+[Password](https://github.com/villagesql/vsql-clickhouse#password) section
+has the steps.
+
+## What it adds
+
+| Function | Returns | What it does |
+|---|---|---|
+| `ch_query(sql)` | text | Runs a ClickHouse query and returns every row as a JSON array, one object per row |
+| `ch_scalar(sql)` | text | Runs a ClickHouse query and returns the first column of the first row, exactly as ClickHouse prints it |
+| `ch_exec(sql)` | integer | Runs DDL or DML and returns the number of rows ClickHouse reports as written |
+| `ch_server_version()` | text | Returns the ClickHouse server version |
+| `ch_status()` | text | Returns the current settings and whether the server is reachable, as JSON |
+
+The `sql` argument is ClickHouse SQL, not MySQL SQL. Do not end a query with
+a `FORMAT` clause, because each function picks the output format it needs.
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `vsql_clickhouse.host`, `vsql_clickhouse.port` | `localhost`, `8123` | Where the ClickHouse HTTP interface listens |
+| `vsql_clickhouse.database`, `vsql_clickhouse.user` | `default`, `default` | The default database and the ClickHouse user |
+| `vsql_clickhouse.password_keyring_id`, `vsql_clickhouse.password_keyring_auth_id` | empty | The keyring entry that holds the password, and the account that owns it |
+| `vsql_clickhouse.secure`, `vsql_clickhouse.tls_verify`, `vsql_clickhouse.tls_ca_file`, `vsql_clickhouse.min_tls_version` | `OFF`, `ON`, empty, `default` | Whether to use HTTPS, and how to check the server certificate |
+| `vsql_clickhouse.connect_timeout_ms`, `vsql_clickhouse.timeout_ms` | `10000`, `30000` | How long a connection and a whole request may take |
+| `vsql_clickhouse.max_result_bytes` | `16777216` | The size ceiling on a `ch_query` result |
+| `vsql_clickhouse.settings` | empty | ClickHouse settings sent with every query |
+| `vsql_clickhouse.session_settings` | empty | ClickHouse settings for this connection only |
+
+## Example
+
+Create a table on ClickHouse and write three rows to it:
+
+```sql
+SELECT ch_exec('CREATE TABLE events (ts DateTime, user_id UInt32, kind String)
+                ENGINE = MergeTree ORDER BY ts') AS written;
+
+SELECT ch_exec('INSERT INTO events VALUES
+                (''2026-12-01 10:00:00'', 1, ''view''),
+                (''2026-12-01 10:05:00'', 1, ''buy''),
+                (''2026-12-01 11:00:00'', 2, ''view'')') AS written;
+```
+
+```
++---------+
+| written |
++---------+
+|       0 |
++---------+
++---------+
+| written |
++---------+
+|       3 |
++---------+
+```
+
+Run an aggregate on ClickHouse and get the rows back as JSON:
+
+```sql
+SELECT ch_query('SELECT kind, count() AS n FROM events GROUP BY kind ORDER BY kind') AS rows_json;
+```
+
+```
++----------------------------------------------+
+| rows_json                                    |
++----------------------------------------------+
+| [{"kind":"buy","n":1},{"kind":"view","n":2}] |
++----------------------------------------------+
+```
+
+Turn the JSON into rows with `JSON_TABLE` and join them with a local table:
+
+```sql
+CREATE TABLE kinds (kind VARCHAR(20) PRIMARY KEY, label VARCHAR(40));
+INSERT INTO kinds VALUES ('buy', 'Purchase'), ('view', 'Page view');
+
+SELECT k.label, jt.n
+FROM JSON_TABLE(
+       ch_query('SELECT kind, count() AS n FROM events GROUP BY kind ORDER BY kind'),
+       '$[*]' COLUMNS (kind VARCHAR(20) PATH '$.kind', n BIGINT PATH '$.n')) AS jt
+JOIN kinds AS k ON k.kind = jt.kind
+ORDER BY k.label;
+```
+
+```
++-----------+------+
+| label     | n    |
++-----------+------+
+| Page view |    2 |
+| Purchase  |    1 |
++-----------+------+
+```
+
+Read one value:
+
+```sql
+SELECT ch_scalar('SELECT max(ts) FROM events') AS latest;
+```
+
+```
++---------------------+
+| latest              |
++---------------------+
+| 2026-12-01 11:00:00 |
++---------------------+
+```
+
+A ClickHouse error becomes an SQL error that carries the ClickHouse message:
+
+```sql
+SELECT ch_scalar('SELECT count() FROM no_such_table');
+```
+
+```
+ERROR 3200 (HY000): VDF error in function 'ch_scalar': ClickHouse error 60 (UNKNOWN_TABLE): Unknown table expression identifier 'no_such_table' in scope SELECT count() FROM no_such_table.
+```
+
+<Warning>
+  Every account that can connect to VillageSQL can call these functions, even
+  one with no grants, and each call runs on ClickHouse as `vsql_clickhouse.user`
+  with that user's rights. Give the ClickHouse user only the grants your
+  VillageSQL users should have.
+</Warning>

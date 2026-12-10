@@ -1,7 +1,7 @@
 ---
-title: "MySQL의 JSON"
+title: "MySQL JSON: JSON 저장, 쿼리, 인덱싱, 내보내기"
 sidebarTitle: "JSON 데이터 저장하기"
-description: "MySQL에서 JSON 데이터를 저장, 쿼리, 인덱싱하는 방법: JSON 열 타입, 경로 표현식, JSON 함수, 그리고 생성 열로 JSON 필드에 인덱스를 만드는 방법입니다."
+description: "JSON 열 타입, 경로 표현식, JSON_SET, 생성 열로 MySQL에서 JSON을 저장, 쿼리, 인덱싱하세요. JSON_OBJECT와 JSON_ARRAYAGG로 행을 JSON으로 내보내고, JSON_TABLE로 JSON을 다시 행으로 바꾸세요."
 keywords: "mysql json, mysql json column, mysql json_extract, mysql json path, mysql json functions, mysql json index, mysql json generated column"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL의 네이티브 `JSON` 열 타입은 삽입 시 JSON을 검증하고, 효율적인 접근을 위해 바이너리 형식으로 저장하며, 전체 문서를 파싱하지 않고 개별 필드를 읽고 수정하는 함수 집합을 제공합니다.
+MySQL에는 삽입 시 JSON을 검증하고 바이너리 형식으로 저장하는 네이티브 `JSON` 열 타입이 있으므로, 전체 문서를 파싱하지 않고 개별 필드를 읽고 수정할 수 있습니다. 필드는 `->` 또는 `JSON_EXTRACT()`로 읽고, `JSON_SET()`으로 바꿉니다. 일반 행을 JSON으로 내보내려면 `JSON_OBJECT()`와 `JSON_ARRAYAGG()`로 JSON을 만들고, JSON 배열을 다시 행으로 바꾸려면 `JSON_TABLE()`을 사용하세요.
 
 ## JSON 저장하기 {#storing-json}
 
@@ -67,6 +67,110 @@ WHERE JSON_CONTAINS(attributes -> '$.tags', '"portable"');
 ```
 
 `->>`는 문자열을 반환하므로, `CAST(attributes ->> '$.ram_gb' AS UNSIGNED)`처럼 명시적으로 캐스팅하지 않는 한 (`16`이 아니라) `'16'`과 비교하는 것이 올바릅니다.
+
+## 행을 JSON으로 변환하기 {#convert-rows-to-json}
+
+`JSON_OBJECT()`는 키와 값 쌍의 목록으로 JSON 객체 하나를 만들고, `JSON_ARRAYAGG()`는 행마다 값 하나씩을 JSON 배열로 모읍니다. 둘을 함께 쓰면 애플리케이션 코드 없이 쿼리 결과를 JSON으로 내보냅니다. 이 섹션의 예제는 노트북과 함께 두 번째 제품도 사용합니다:
+
+```sql
+INSERT INTO products (name, attributes) VALUES (
+    'Monitor',
+    '{"brand": "Zenith", "size_in": 27, "tags": ["4k"]}'
+);
+```
+
+행마다 객체 하나:
+
+```sql
+SELECT JSON_OBJECT('id', id, 'name', name) AS product FROM products;
+```
+
+```text
++------------------------------+
+| product                      |
++------------------------------+
+| {"id": 1, "name": "Laptop"}  |
+| {"id": 2, "name": "Monitor"} |
++------------------------------+
+```
+
+결과 집합 전체를 JSON 배열 하나로:
+
+```sql
+SELECT JSON_ARRAYAGG(JSON_OBJECT('id', id, 'name', name)) AS products FROM products;
+```
+
+```text
++-------------------------------------------------------------+
+| products                                                    |
++-------------------------------------------------------------+
+| [{"id": 1, "name": "Laptop"}, {"id": 2, "name": "Monitor"}] |
++-------------------------------------------------------------+
+```
+
+값 자체가 JSON일 수도 있으며, 그러면 중첩됩니다. 여기서 `->`는 `tags` 배열을 JSON 그대로 전달하고, `->>`는 브랜드를 일반 문자열로 전달합니다:
+
+```sql
+SELECT JSON_OBJECT(
+    'name',  name,
+    'brand', attributes ->> '$.brand',
+    'tags',  attributes -> '$.tags'
+) AS product FROM products;
+```
+
+```text
++------------------------------------------------------------------+
+| product                                                          |
++------------------------------------------------------------------+
+| {"name": "Laptop", "tags": ["portable", "pro"], "brand": "Acme"} |
+| {"name": "Monitor", "tags": ["4k"], "brand": "Zenith"}           |
++------------------------------------------------------------------+
+```
+
+MySQL은 JSON 객체의 키를 자체 순서로 정렬하므로, 출력의 키가 항상 쿼리의 순서를 따르지는 않습니다.
+
+## JSON을 행으로 변환하기 {#convert-json-to-rows}
+
+`JSON_TABLE()`은 그 반대를 합니다: JSON 문서를 읽어, 선택하고 조인하고 필터링할 수 있는 행과 타입이 지정된 열을 반환합니다. 각 열은 행 경로를 기준으로 한 상대 경로를 지정합니다. 이 쿼리는 각 제품의 태그마다 행 하나를 반환합니다:
+
+```sql
+SELECT p.name, t.tag
+FROM products AS p,
+     JSON_TABLE(p.attributes, '$.tags[*]' COLUMNS (tag VARCHAR(20) PATH '$')) AS t;
+```
+
+```text
++---------+----------+
+| name    | tag      |
++---------+----------+
+| Laptop  | portable |
+| Laptop  | pro      |
+| Monitor | 4k       |
++---------+----------+
+```
+
+`JSON_TABLE()`은 애플리케이션이 보내는 객체 배열 같은 JSON 리터럴도 읽습니다. `FOR ORDINALITY`는 행에 번호를 매깁니다:
+
+```sql
+SELECT *
+FROM JSON_TABLE(
+    '[{"sku": "A-1", "qty": 2}, {"sku": "B-7", "qty": 5}]',
+    '$[*]' COLUMNS (
+        row_num FOR ORDINALITY,
+        sku     VARCHAR(10) PATH '$.sku',
+        qty     INT         PATH '$.qty'
+    )
+) AS items;
+```
+
+```text
++---------+------+------+
+| row_num | sku  | qty  |
++---------+------+------+
+|       1 | A-1  |    2 |
+|       2 | B-7  |    5 |
++---------+------+------+
+```
 
 ## JSON 수정하기 {#modifying-json}
 

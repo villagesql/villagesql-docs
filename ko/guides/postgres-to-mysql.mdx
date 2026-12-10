@@ -1,7 +1,7 @@
 ---
-title: "PostgreSQL을 MySQL로 변환하기: 마이그레이션 가이드"
+title: "PostgreSQL을 MySQL로 변환하기: 방법과 실전 예제"
 sidebarTitle: "PostgreSQL에서 마이그레이션하기"
-description: "PostgreSQL 데이터베이스를 MySQL로 마이그레이션하는 방법: 데이터 타입 매핑, AUTO_INCREMENT 대 시퀀스, SQL 방언 차이, 피해야 할 마이그레이션 함정입니다."
+description: "pg_dump, CSV 내보내기, LOAD DATA로 PostgreSQL 데이터베이스를 MySQL로 변환하거나, Debezium으로 둘을 계속 동기화하세요. 타입 매핑 표와, 테이블 하나를 처음부터 끝까지 옮기는 실전 예제가 들어 있습니다."
 keywords: "postgresql to mysql migration, postgres to mysql, mysql vs postgresql differences, mysql auto_increment vs sequence, mysql migration guide, convert postgresql schema to mysql, mysql dialect differences, convert postgresql to mysql, postgresql to mysql converter, convert postgres to mysql, migrate data from postgres to mysql, migrate postgres database to mysql"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-PostgreSQL과 MySQL은 ANSI SQL 구문을 공유하지만, 마이그레이션에 데이터 타입, 기본 동작, SQL 방언 차이에 대한 세심한 주의가 필요할 만큼 갈라져 있습니다. 작업의 대부분은 스키마 변환과 PostgreSQL 고유 기능에 의존하는 쿼리 수정입니다.
+PostgreSQL 데이터베이스를 MySQL로 변환하려면 `pg_dump -s`로 스키마를 내보내고, 이를 MySQL용으로 변환하고, 각 테이블의 데이터를 CSV로 내보낸 다음, `LOAD DATA LOCAL INFILE`로 CSV를 로드하세요. 옮기는 동안 PostgreSQL 데이터베이스가 계속 살아 있어야 한다면, 대신 Debezium으로 변경 사항을 MySQL로 스트리밍하세요. 모든 스키마를 올바르게 변환하는 도구는 없으므로, 데이터 타입과 PostgreSQL 고유 쿼리는 직접 고쳐야 한다고 예상하세요. 그 수작업이 일의 대부분이며, 아래 섹션들이 이를 다룹니다: 타입 매핑, 방언 차이, 그리고 테이블 하나를 처음부터 끝까지 옮기는 [실전 예제](#worked-example-convert-one-table)입니다.
 
 이 가이드는 PostgreSQL을 MySQL로 마이그레이션하는 것을 다룹니다. [VillageSQL](https://villagesql.com/install) — PostgreSQL 스타일의 확장 프레임워크를 위에 더한, MySQL의 오픈 소스 드롭인 대체품 — 같은 MySQL 호환 서버로 옮길 때 흔한 방향입니다. 그 프레임워크 덕분에 이 가이드에는 스키마와 데이터뿐 아니라 PostgreSQL 확장이 자리 잡을 곳도 있습니다; 아래의 [확장 가져오기](#bringing-your-extensions)를 보세요. 데이터를 반대 방향으로 옮긴다면, 아래의 타입 매핑과 방언 차이는 역으로 여전히 적용되지만 마이그레이션 도구 섹션은 적용되지 않습니다.
 
@@ -25,14 +25,155 @@ PostgreSQL과 MySQL은 ANSI SQL 구문을 공유하지만, 마이그레이션에
 ```bash
 # Schema only, plain SQL text
 pg_dump -s -f schema.sql mydb
-
-# Data only, as INSERT statements (portable, but slower to load than COPY)
-pg_dump -a --inserts -f data.sql mydb
 ```
 
-`pg_dump`의 스키마 출력은 PostgreSQL 구문(`SERIAL`, `BOOLEAN`, PostgreSQL 고유 `CREATE TABLE` 절)을 사용하므로, 스키마 파일은 MySQL에서 실행되기 전에 아래의 타입 매핑 표를 사용해 수동으로 변환해야 합니다. 모든 경우에 이 변환을 자동으로 그리고 올바르게 수행하는 도구는 없습니다 — 대부분의 마이그레이션에서 이것을 기본 경로로 생각하세요.
+`pg_dump`의 스키마 출력은 PostgreSQL 구문(`SERIAL`, `BOOLEAN`, PostgreSQL 고유 `CREATE TABLE` 절)을 사용하므로, 스키마 파일은 MySQL에서 실행되기 전에 아래의 타입 매핑 표를 사용해 수동으로 변환해야 합니다.
 
 **JDBC 싱크 커넥터와 함께 쓰는 Debezium**([debezium.io](https://debezium.io), Apache-2.0 라이선스, 활발히 유지 관리됨)은 PostgreSQL의 미리 쓰기 로그를 읽어 Kafka Connect를 통해 변경을 MySQL로 스트리밍하며, 일회성 복사 대신 지속적인 복제를 제공합니다. 마이그레이션 중에 소스 데이터베이스가 계속 살아서 쓰기 가능해야 하거나, 전환이 아니라 지속적인 동기화가 필요할 때 올바른 도구입니다. 실행 중인 Kafka와 Kafka Connect 클러스터가 필요한데, 이는 일회성 마이그레이션에 필요한 것보다 많은 인프라입니다 — 한 번의 전환이라면 대신 `pg_dump`를 사용하세요.
+
+## 실전 예제: 테이블 하나 변환하기 {#worked-example-convert-one-table}
+
+이 예제는 `pg_dump`, CSV 파일, `LOAD DATA LOCAL INFILE`을 사용해 작은 `customers` 테이블을 PostgreSQL 16에서 MySQL 8.4로 옮깁니다. 이 테이블에는 가장 자주 주의가 필요한 네 가지 열 타입이 있습니다: `SERIAL`, `BOOLEAN`, `TIMESTAMP`, `TEXT`입니다.
+
+**1. PostgreSQL의 소스 테이블**(데이터베이스 `shop`):
+
+```sql
+CREATE TABLE customers (
+    id         SERIAL PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+INSERT INTO customers (email, is_active, created_at) VALUES
+    ('ana@example.com',  true,  '2026-01-15 09:30:00'),
+    ('ben@example.com',  false, '2026-02-03 14:05:00'),
+    ('cleo@example.com', true,  '2026-03-21 18:45:00');
+```
+
+**2. 테이블의 스키마를 덤프합니다.** `-s`(스키마만)와 `-t`(테이블 하나)를 붙여 `pg_dump`를 실행하세요:
+
+```bash
+pg_dump -s -t customers shop
+```
+
+다음은 출력에서 테이블을 기술하는 문들입니다. 전체 출력에는 PostgreSQL 설정, 주석, 소유권 문도 들어 있는데, MySQL에는 필요하지 않습니다:
+
+```sql
+CREATE TABLE public.customers (
+    id integer NOT NULL,
+    email text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE public.customers_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.customers_id_seq OWNED BY public.customers.id;
+
+ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('public.customers_id_seq'::regclass);
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+```
+
+`pg_dump`는 `SERIAL` 열을 `integer` 열, 시퀀스, 그리고 `nextval()`을 호출하는 기본값으로 씁니다. MySQL에서는 이 셋이 모두 `AUTO_INCREMENT` 열 하나가 됩니다.
+
+**3. 테이블을 MySQL용으로 변환합니다.** MySQL에 데이터베이스 `shop`을 만든 다음, 그 안에서 이 문을 실행하세요:
+
+```sql
+CREATE TABLE customers (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+각 변경은 [타입 매핑 표](#data-type-mapping)에서 나옵니다: `SERIAL`은 `INT AUTO_INCREMENT`가 되고, `BOOLEAN`은 `TINYINT(1)`이 되며, `timestamp without time zone`은 마찬가지로 시간대를 저장하지 않는 `DATETIME`이 됩니다. 기본값 `now()`는 `CURRENT_TIMESTAMP`가 됩니다. MySQL 8.4는 테이블을 만들고, `TINYINT(1)`의 `(1)` 때문에 경고 하나, 1681 `Integer display width is deprecated and will be removed in a future release.`를 반환합니다.
+
+**4. PostgreSQL에서 데이터를 CSV로 내보냅니다.** `psql` 명령 `\copy`는 `psql`이 실행되는 머신에 파일을 쓰므로, 데이터베이스 서버의 파일 접근 권한이 필요하지 않습니다:
+
+```bash
+psql -d shop -c "\copy customers TO 'customers.csv' CSV HEADER"
+```
+
+```text
+COPY 3
+```
+
+파일에는 헤더 줄이 있고, PostgreSQL은 각 `BOOLEAN` 값을 `t` 또는 `f`로 씁니다:
+
+```text
+id,email,is_active,created_at
+1,ana@example.com,t,2026-01-15 09:30:00
+2,ben@example.com,f,2026-02-03 14:05:00
+3,cleo@example.com,t,2026-03-21 18:45:00
+```
+
+**5. CSV를 MySQL에 로드합니다.** `LOAD DATA LOCAL INFILE`은 클라이언트 머신의 파일을 읽으며, 서버와 클라이언트가 모두 이를 허용해야 합니다. 서버 변수 `local_infile`은 기본적으로 `OFF`입니다. 이를 켜기 전에는 로드가 `ERROR 3948 (42000): Loading local data is disabled; this must be enabled on both the client and server sides`로 실패합니다. root처럼 `SYSTEM_VARIABLES_ADMIN` 권한이 있는 사용자로 켜세요:
+
+```sql
+SET GLOBAL local_infile = ON;
+```
+
+그다음 `customers.csv`가 있는 디렉토리에서 클라이언트 옵션 `--local-infile=1`로 연결하세요:
+
+```bash
+mysql -u root -p --local-infile=1 shop
+```
+
+```sql
+LOAD DATA LOCAL INFILE 'customers.csv'
+INTO TABLE customers
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+IGNORE 1 LINES
+(id, email, @is_active, created_at)
+SET is_active = (@is_active = 't');
+```
+
+```text
+Query OK, 3 rows affected (0.00 sec)
+Records: 3  Deleted: 0  Skipped: 0  Warnings: 0
+```
+
+`IGNORE 1 LINES`는 헤더 줄을 건너뜁니다. 이 문은 `is_active` 필드를 변수 `@is_active`로 읽고, `SET` 절이 `t`에는 1을, `f`에는 0을 저장합니다. `id` 값은 그대로 로드됩니다. 로드가 끝나면 `SET GLOBAL local_infile = OFF;`로 `local_infile`을 다시 끄세요. 이후 MySQL은 로드된 가장 큰 `id`보다 위에서 `AUTO_INCREMENT`를 이어 가므로, 다음에 삽입되는 행은 `id` 4를 받고, 시퀀스를 재설정할 필요가 없습니다.
+
+**6. 양쪽의 행 수를 확인합니다.** PostgreSQL에서:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
+ count 
+-------
+     3
+(1 row)
+```
+
+MySQL에서:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
++----------+
+| COUNT(*) |
++----------+
+|        3 |
++----------+
+1 row in set (0.00 sec)
+```
+
+실제 마이그레이션에서는 각 테이블에 대해 2단계부터 6단계까지를 반복하고, 부모 테이블을 그 테이블을 외래 키로 참조하는 테이블보다 먼저 로드하세요. `LOCAL` 로드는 외래 키를 위반하는 행에서 멈추지 않습니다. 그 행을 건너뛰고, `Skipped`에 세고, 경고 1452를 발생시키므로, `Skipped`가 0인지 확인하고 0이 아니면 `SHOW WARNINGS`를 실행하세요.
 
 ## 데이터 타입 매핑 {#data-type-mapping}
 

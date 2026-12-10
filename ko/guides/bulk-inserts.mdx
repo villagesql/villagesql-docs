@@ -1,7 +1,7 @@
 ---
-title: "MySQL의 대량 삽입"
+title: "MySQL 대량 삽입: 다중 행 INSERT, LOAD DATA, 배치 크기"
 sidebarTitle: "대량으로 삽입하기"
-description: "MySQL에 대량의 데이터를 효율적으로 삽입하는 방법: 다중 행 INSERT, LOAD DATA INFILE, INSERT...SELECT, 키 비활성화, 성능을 위한 트랜잭션 배치 처리."
+description: "MySQL에는 BULK INSERT 문이 없습니다. 다중 행 INSERT, LOAD DATA INFILE, 또는 클라이언트 측 배치 처리를 사용하고, 각 배치의 크기를 max_allowed_packet에 맞추세요."
 keywords: "mysql bulk insert, mysql load data infile, mysql batch insert, mysql fast insert, mysql import csv, mysql bulk load performance"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-행을 하나씩 삽입하는 것은 대량 가져오기를 느리게 만드는 가장 빠른 방법입니다. MySQL은 각 단일 행 `INSERT`를 완전한 트랜잭션 커밋으로 처리합니다 — 파싱, 계획, 실행, fsync. 규모가 커지면 행당 오버헤드가 지배적이 됩니다. 이를 피하는 방법은 다음과 같습니다.
+MySQL에는 `BULK INSERT` 문이 없습니다. 서버는 이를 구문 오류로 거부합니다:
+
+```sql
+BULK INSERT products FROM '/tmp/products.csv';
+```
+
+```text
+ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'BULK INSERT products FROM '/tmp/products.csv'' at line 1
+```
+
+많은 행을 한 번에 로드하려면 다중 행 `INSERT`, `LOAD DATA INFILE`, `INSERT ... SELECT`, 또는 클라이언트가 하나의 트랜잭션으로 감싸는 삽입 배치를 사용하세요. 이 페이지는 각 방법과 배치 크기를 정하는 방법을 다룹니다.
+
+행을 하나씩 삽입하는 것은 대량 가져오기를 느리게 만드는 가장 빠른 방법입니다. MySQL은 각 단일 행 `INSERT`를 완전한 트랜잭션 커밋으로 처리합니다 — 파싱, 계획, 실행, fsync. 규모가 커지면 행당 오버헤드가 지배적이 됩니다.
 
 ## 다중 행 INSERT {#multi-row-insert}
 
@@ -30,6 +42,38 @@ INSERT INTO products (name, price) VALUES
 
 배치 크기가 중요합니다. 문당 수백에서 수천 행이 보통 최적입니다 — 더 큰 배치는 메모리 압박을 높이고 트랜잭션 지속 시간을 늘립니다. 워크로드에 맞는 최적점을 찾으려면 벤치마크하세요. 배치당 500–2000행이 일반적인 시작점입니다.
 
+## 배치 크기와 max_allowed_packet {#batch-size-and-max_allowed_packet}
+
+서버는 `max_allowed_packet` 시스템 변수보다 큰 문을 모두 거부하므로, 이 변수가 다중 행 `INSERT` 하나의 상한을 정합니다. 배치 크기를 고르기 전에 값을 확인하세요:
+
+```sql
+SHOW VARIABLES LIKE 'max_allowed_packet';
+```
+
+```text
++--------------------+----------+
+| Variable_name      | Value    |
++--------------------+----------+
+| max_allowed_packet | 67108864 |
++--------------------+----------+
+```
+
+기본값은 64 MB(67108864바이트)입니다. 아래 예제에서는 제한을 1 MB로 설정했고, `big_insert.sql`에는 길이가 1,183,930바이트인 50,000행짜리 `INSERT` 하나가 들어 있습니다:
+
+```sql
+SET GLOBAL max_allowed_packet = 1048576;
+```
+
+```bash
+mysql shop < big_insert.sql
+```
+
+```text
+ERROR 1153 (08S01) at line 1: Got a packet bigger than 'max_allowed_packet' bytes
+```
+
+문 전체가 실패하고, 테이블에는 50,000행 중 한 행도 들어가지 않습니다. 서버는 연결도 닫습니다. 같은 1 MB 제한에서도, 같은 행을 각각 약 590 KB인 25,000행짜리 문 두 개로 나누면 로드됩니다. 배치는 행 수가 아니라 바이트로 측정하고, 각 문을 `max_allowed_packet`보다 작게 유지하세요. 테스트를 마치면 `SET GLOBAL max_allowed_packet = 67108864;`로 제한을 기본값으로 되돌리세요.
+
 ## 트랜잭션 배치 처리 {#transaction-batching}
 
 많은 INSERT를 하나의 트랜잭션으로 감싸면 문마다 발생하는 커밋 오버헤드를 피할 수 있습니다:
@@ -49,7 +93,7 @@ COMMIT;
 
 ## LOAD DATA INFILE {#load-data-infile}
 
-큰 CSV 가져오기에는 `LOAD DATA INFILE`이 가장 빠른 MySQL 네이티브 옵션입니다 — 행마다 SQL 파싱을 거치지 않으므로 배치 INSERT보다 훨씬 빠릅니다.
+큰 CSV 가져오기에는 `LOAD DATA LOCAL INFILE`이 가장 빠른 MySQL 네이티브 옵션입니다. [성능 비교](#performance-comparison)에서 측정한 실행에서는 100,000행을 0.17초에 로드했고, 문당 1000행인 다중 행 INSERT는 0.26초가 걸렸습니다.
 
 ```sql
 LOAD DATA INFILE '/var/lib/mysql-files/products.csv'
@@ -121,17 +165,19 @@ SET unique_checks = 0;
 SET unique_checks = 1;
 ```
 
-로드가 끝나면 즉시 다시 활성화하세요. 실제로 중복이 있는 데이터에서 `unique_checks`를 비활성화하면 손상된 인덱스가 만들어집니다.
+로드가 끝나면 즉시 다시 활성화하세요. MySQL 매뉴얼이 InnoDB 대량 로드에 대해 권고하는 대로, 데이터에 중복 키가 없다고 확신할 때만 `unique_checks`를 끄세요.
 
 ## 성능 비교 {#performance-comparison}
 
-| 방법 | 상대 속도 | 적합한 용도 |
+아래 시간은 Docker 컨테이너 하나(VillageSQL 0.0.8, MySQL 8.4.11, 기본 설정)에서 한 번 실행한 결과로, `AUTO_INCREMENT` 기본 키가 있는 빈 InnoDB 테이블에 열이 두 개인 행 100,000개를 로드했습니다. 클라이언트는 같은 컨테이너에서 실행했습니다.
+
+| 방법 | 100,000행에 걸린 시간 | 적합한 용도 |
 |:-------|:--------------|:---------|
-| 단일 행 INSERT(자동 커밋) | 가장 느림 | 소량, 대화형 |
-| 단일 행 INSERT(트랜잭션으로 배치) | 2–5배 빠름 | 중간 규모 |
-| 다중 행 INSERT | 5–20배 빠름 | 대부분의 대량 로드 |
-| LOAD DATA INFILE | 가장 빠름(단일 행보다 10–100배 빠른 경우가 많음) | 큰 CSV 가져오기 |
-| INSERT...SELECT | 빠름(서버 측 복사) | 테이블 간 복사 |
+| 단일 행 INSERT(자동 커밋) | 49.20 s | 소량, 대화형 |
+| 단일 행 INSERT(트랜잭션으로 배치) | 2.67 s | 중간 규모 |
+| 다중 행 INSERT, 문당 1000행 | 0.26 s | 대부분의 대량 로드 |
+| LOAD DATA LOCAL INFILE | 0.17 s | 큰 CSV 가져오기 |
+| 스테이징 테이블에서 INSERT...SELECT | 0.17 s | 테이블 간 복사 |
 
 정확한 수치는 행 크기, 인덱스, 하드웨어, 구성에 따라 크게 달라집니다. 각자의 경우를 벤치마크하세요.
 
@@ -156,7 +202,6 @@ SET unique_checks = 1;
 | `ERROR 1290: The MySQL server is running with the --secure-file-priv option` | `SHOW VARIABLES LIKE 'secure_file_priv'`에 표시된 디렉토리로 파일을 옮기거나 `LOAD DATA LOCAL INFILE` 사용 |
 | `ERROR 3948: Loading local data is disabled` | 서버에서 `SET GLOBAL local_infile = 1`, 클라이언트에서 `--local-infile=1`로 활성화 |
 | 배치 처리 후에도 대량 삽입이 여전히 느림 | `autocommit`이 ON인지 확인 — 각 문이 개별적으로 커밋됨; 명시적인 `BEGIN...COMMIT` 블록으로 감싸기 |
-| `unique_checks` 비활성화 후 깨끗한 것으로 알려진 데이터에서 중복 키 오류 | `unique_checks = 0`은 로드 중 고유성을 검증하지 않으며 중복이 있으면 인덱스를 손상시킴 — 항상 먼저 검증하세요 |
 | `LOAD DATA`가 행을 잘못 파싱함 | `FIELDS TERMINATED BY`, `ENCLOSED BY`, `LINES TERMINATED BY`가 실제 파일 형식과 일치하는지 확인; 로드 후 `SHOW WARNINGS` 사용 |
 
 이 로딩 기법들은 MySQL의 드롭인 대체품이자 확장 기능을 갖춘 [VillageSQL](https://villagesql.com/install)에서도 변경 없이 동작합니다.
