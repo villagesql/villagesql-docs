@@ -1,7 +1,7 @@
 ---
-title: "MySQL 中的 JSON"
+title: "MySQL JSON：存储、查询、索引和导出 JSON"
 sidebarTitle: "存储 JSON 数据"
-description: "如何在 MySQL 中存储、查询和索引 JSON 数据：JSON 列类型、路径表达式、JSON 函数，以及如何用生成列为 JSON 字段建立索引。"
+description: "使用 JSON 列类型、路径表达式、JSON_SET 和生成列在 MySQL 中存储、查询和索引 JSON。用 JSON_OBJECT 和 JSON_ARRAYAGG 把行导出为 JSON，再用 JSON_TABLE 把 JSON 转回行。"
 keywords: "mysql json, mysql json column, mysql json_extract, mysql json path, mysql json functions, mysql json index, mysql json generated column"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL 的原生 `JSON` 列类型在插入时验证 JSON，以二进制格式存储以便高效访问，并提供一组函数，用于读取和修改单个字段而无需解析整个文档。
+MySQL 有原生的 `JSON` 列类型，它在插入时验证 JSON 并以二进制格式存储，所以您可以读取和修改单个字段而无需解析整个文档。用 `->` 或 `JSON_EXTRACT()` 读取字段，用 `JSON_SET()` 修改字段。要把普通的行导出为 JSON，请用 `JSON_OBJECT()` 和 `JSON_ARRAYAGG()` 构建它；要把 JSON 数组转回行，请使用 `JSON_TABLE()`。
 
 ## 存储 JSON {#storing-json}
 
@@ -67,6 +67,110 @@ WHERE JSON_CONTAINS(attributes -> '$.tags', '"portable"');
 ```
 
 请注意，`->>` 返回字符串，所以与 `'16'`（而不是 `16`）比较才是正确的，除非您显式转换：`CAST(attributes ->> '$.ram_gb' AS UNSIGNED)`。
+
+## 把行转换为 JSON {#convert-rows-to-json}
+
+`JSON_OBJECT()` 用一组键值对构建一个 JSON 对象，`JSON_ARRAYAGG()` 把每行的一个值收集到一个 JSON 数组中。两者结合，无需应用程序代码就能把查询结果导出为 JSON。本节的示例除了笔记本电脑之外，还使用第二个产品：
+
+```sql
+INSERT INTO products (name, attributes) VALUES (
+    'Monitor',
+    '{"brand": "Zenith", "size_in": 27, "tags": ["4k"]}'
+);
+```
+
+每行一个对象：
+
+```sql
+SELECT JSON_OBJECT('id', id, 'name', name) AS product FROM products;
+```
+
+```text
++------------------------------+
+| product                      |
++------------------------------+
+| {"id": 1, "name": "Laptop"}  |
+| {"id": 2, "name": "Monitor"} |
++------------------------------+
+```
+
+把整个结果集作为一个 JSON 数组：
+
+```sql
+SELECT JSON_ARRAYAGG(JSON_OBJECT('id', id, 'name', name)) AS products FROM products;
+```
+
+```text
++-------------------------------------------------------------+
+| products                                                    |
++-------------------------------------------------------------+
+| [{"id": 1, "name": "Laptop"}, {"id": 2, "name": "Monitor"}] |
++-------------------------------------------------------------+
+```
+
+值本身也可以是 JSON，这样它就被嵌套进去。这里 `->` 把 `tags` 数组作为 JSON 原样传入，而 `->>` 把品牌作为普通字符串传入：
+
+```sql
+SELECT JSON_OBJECT(
+    'name',  name,
+    'brand', attributes ->> '$.brand',
+    'tags',  attributes -> '$.tags'
+) AS product FROM products;
+```
+
+```text
++------------------------------------------------------------------+
+| product                                                          |
++------------------------------------------------------------------+
+| {"name": "Laptop", "tags": ["portable", "pro"], "brand": "Acme"} |
+| {"name": "Monitor", "tags": ["4k"], "brand": "Zenith"}           |
++------------------------------------------------------------------+
+```
+
+MySQL 按它自己的顺序对 JSON 对象的键排序，所以输出中的键并不总是遵循查询中的顺序。
+
+## 把 JSON 转换为行 {#convert-json-to-rows}
+
+`JSON_TABLE()` 做相反的事：它读取一个 JSON 文档，返回您可以查询、连接和筛选的行与带类型的列。每一列指定一个相对于行路径的路径。下面的查询为每个产品的每个标签返回一行：
+
+```sql
+SELECT p.name, t.tag
+FROM products AS p,
+     JSON_TABLE(p.attributes, '$.tags[*]' COLUMNS (tag VARCHAR(20) PATH '$')) AS t;
+```
+
+```text
++---------+----------+
+| name    | tag      |
++---------+----------+
+| Laptop  | portable |
+| Laptop  | pro      |
+| Monitor | 4k       |
++---------+----------+
+```
+
+`JSON_TABLE()` 也可以读取 JSON 字面量，例如应用程序发送的对象数组。`FOR ORDINALITY` 为行编号：
+
+```sql
+SELECT *
+FROM JSON_TABLE(
+    '[{"sku": "A-1", "qty": 2}, {"sku": "B-7", "qty": 5}]',
+    '$[*]' COLUMNS (
+        row_num FOR ORDINALITY,
+        sku     VARCHAR(10) PATH '$.sku',
+        qty     INT         PATH '$.qty'
+    )
+) AS items;
+```
+
+```text
++---------+------+------+
+| row_num | sku  | qty  |
++---------+------+------+
+|       1 | A-1  |    2 |
+|       2 | B-7  |    5 |
++---------+------+------+
+```
 
 ## 修改 JSON {#modifying-json}
 
