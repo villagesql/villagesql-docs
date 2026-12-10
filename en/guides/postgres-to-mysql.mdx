@@ -1,7 +1,7 @@
 ---
-title: "Convert PostgreSQL to MySQL: Migration Guide"
+title: "Convert PostgreSQL to MySQL: Methods and a Worked Example"
 sidebarTitle: "Migrating from PostgreSQL"
-description: "How to migrate a PostgreSQL database to MySQL: data type mapping, AUTO_INCREMENT vs sequences, SQL dialect differences, and migration pitfalls to avoid."
+description: "Convert a PostgreSQL database to MySQL with pg_dump, CSV export, and LOAD DATA, or keep both in sync with Debezium. Includes a type mapping table and a worked example that moves one table end to end."
 keywords: "postgresql to mysql migration, postgres to mysql, mysql vs postgresql differences, mysql auto_increment vs sequence, mysql migration guide, convert postgresql schema to mysql, mysql dialect differences, convert postgresql to mysql, postgresql to mysql converter, convert postgres to mysql, migrate data from postgres to mysql, migrate postgres database to mysql"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-PostgreSQL and MySQL share ANSI SQL syntax but diverge in enough ways that a migration requires careful attention to data types, default behaviors, and SQL dialect differences. Most of the work is schema translation and fixing queries that rely on PostgreSQL-specific features.
+To convert a PostgreSQL database to MySQL, export the schema with `pg_dump -s`, translate it to MySQL, export each table's data as CSV, and load the CSV with `LOAD DATA LOCAL INFILE`. If the PostgreSQL database must stay live during the move, stream its changes into MySQL with Debezium instead. No tool converts every schema correctly, so expect to fix data types and PostgreSQL-specific queries by hand. That hand work is most of the job, and the sections below cover it: the type mapping, the dialect differences, and a [worked example](#worked-example-convert-one-table) that moves one table end to end.
 
 This guide covers migrating PostgreSQL to MySQL, the common direction when moving onto a MySQL-compatible server such as [VillageSQL](https://villagesql.com/install) — an open-source, drop-in replacement for MySQL that adds a PostgreSQL-style extension framework on top. That framework is why this guide has a place for your PostgreSQL extensions to land, not just your schema and data; see [Bringing Your Extensions](#bringing-your-extensions) below. If you are moving data the other way, the type mapping and dialect differences below still apply in reverse, but the migration tooling section does not.
 
@@ -25,14 +25,155 @@ This guide covers migrating PostgreSQL to MySQL, the common direction when movin
 ```bash
 # Schema only, plain SQL text
 pg_dump -s -f schema.sql mydb
-
-# Data only, as INSERT statements (portable, but slower to load than COPY)
-pg_dump -a --inserts -f data.sql mydb
 ```
 
-`pg_dump`'s schema output uses PostgreSQL syntax (`SERIAL`, `BOOLEAN`, PostgreSQL-specific `CREATE TABLE` clauses), so the schema file needs manual translation using the type mapping table below before it will run against MySQL. There is no tool that does this translation automatically and correctly for every case — treat this as the default path for most migrations.
+`pg_dump`'s schema output uses PostgreSQL syntax (`SERIAL`, `BOOLEAN`, PostgreSQL-specific `CREATE TABLE` clauses), so the schema file needs manual translation using the type mapping table below before it will run against MySQL.
 
 **Debezium with a JDBC sink connector** ([debezium.io](https://debezium.io), Apache-2.0 license, actively maintained) reads PostgreSQL's write-ahead log and streams changes into MySQL through Kafka Connect, giving continuous replication instead of a one-time copy. This is the right tool when the source database must stay live and writable during migration, or when you need ongoing sync rather than a cutover. It requires a running Kafka and Kafka Connect cluster, which is more infrastructure than a one-off migration needs — for a single cutover, use `pg_dump` instead.
+
+## Worked Example: Convert One Table
+
+This example moves a small `customers` table from PostgreSQL 16 to MySQL 8.4 with `pg_dump`, a CSV file, and `LOAD DATA LOCAL INFILE`. The table has the four column types that need attention most often: `SERIAL`, `BOOLEAN`, `TIMESTAMP`, and `TEXT`.
+
+**1. The source table in PostgreSQL** (database `shop`):
+
+```sql
+CREATE TABLE customers (
+    id         SERIAL PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+INSERT INTO customers (email, is_active, created_at) VALUES
+    ('ana@example.com',  true,  '2026-01-15 09:30:00'),
+    ('ben@example.com',  false, '2026-02-03 14:05:00'),
+    ('cleo@example.com', true,  '2026-03-21 18:45:00');
+```
+
+**2. Dump the schema of the table.** Run `pg_dump` with `-s` (schema only) and `-t` (one table):
+
+```bash
+pg_dump -s -t customers shop
+```
+
+These are the statements in the output that describe the table. The full output also holds PostgreSQL settings, comments, and ownership statements, which MySQL does not need:
+
+```sql
+CREATE TABLE public.customers (
+    id integer NOT NULL,
+    email text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE public.customers_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.customers_id_seq OWNED BY public.customers.id;
+
+ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('public.customers_id_seq'::regclass);
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+```
+
+`pg_dump` writes the `SERIAL` column as an `integer` column, a sequence, and a default that calls `nextval()`. In MySQL, all three become one `AUTO_INCREMENT` column.
+
+**3. Translate the table to MySQL.** Create the database `shop` in MySQL, then run this statement in it:
+
+```sql
+CREATE TABLE customers (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    email      TEXT NOT NULL,
+    is_active  TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+Each change comes from the [type mapping table](#data-type-mapping): `SERIAL` becomes `INT AUTO_INCREMENT`, `BOOLEAN` becomes `TINYINT(1)`, and `timestamp without time zone` becomes `DATETIME`, which also does not store a time zone. The default `now()` becomes `CURRENT_TIMESTAMP`. MySQL 8.4 creates the table and returns one warning, 1681 `Integer display width is deprecated and will be removed in a future release.`, because of the `(1)` in `TINYINT(1)`.
+
+**4. Export the data from PostgreSQL as CSV.** The `psql` command `\copy` writes the file on the machine where `psql` runs, so it does not need file access on the database server:
+
+```bash
+psql -d shop -c "\copy customers TO 'customers.csv' CSV HEADER"
+```
+
+```text
+COPY 3
+```
+
+The file has a header line, and PostgreSQL writes each `BOOLEAN` value as `t` or `f`:
+
+```text
+id,email,is_active,created_at
+1,ana@example.com,t,2026-01-15 09:30:00
+2,ben@example.com,f,2026-02-03 14:05:00
+3,cleo@example.com,t,2026-03-21 18:45:00
+```
+
+**5. Load the CSV into MySQL.** `LOAD DATA LOCAL INFILE` reads a file from the client machine, and both the server and the client must allow it. The server variable `local_infile` is `OFF` by default. Until you turn it on, the load fails with `ERROR 3948 (42000): Loading local data is disabled; this must be enabled on both the client and server sides`. Turn it on as a user with the `SYSTEM_VARIABLES_ADMIN` privilege, such as root:
+
+```sql
+SET GLOBAL local_infile = ON;
+```
+
+Then connect with the client option `--local-infile=1`, from the directory that holds `customers.csv`:
+
+```bash
+mysql -u root -p --local-infile=1 shop
+```
+
+```sql
+LOAD DATA LOCAL INFILE 'customers.csv'
+INTO TABLE customers
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+IGNORE 1 LINES
+(id, email, @is_active, created_at)
+SET is_active = (@is_active = 't');
+```
+
+```text
+Query OK, 3 rows affected (0.00 sec)
+Records: 3  Deleted: 0  Skipped: 0  Warnings: 0
+```
+
+`IGNORE 1 LINES` skips the header line. The statement reads the `is_active` field into the variable `@is_active`, and the `SET` clause stores 1 for `t` and 0 for `f`. The `id` values load as they are. When the load is done, turn `local_infile` off again with `SET GLOBAL local_infile = OFF;`. MySQL then continues `AUTO_INCREMENT` above the highest loaded `id`, so the next inserted row gets `id` 4, and you do not need to reset a sequence.
+
+**6. Check the row counts on both sides.** In PostgreSQL:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
+ count 
+-------
+     3
+(1 row)
+```
+
+In MySQL:
+
+```sql
+SELECT COUNT(*) FROM customers;
+```
+
+```text
++----------+
+| COUNT(*) |
++----------+
+|        3 |
++----------+
+1 row in set (0.00 sec)
+```
+
+For a real migration, repeat steps 2 to 6 for each table, and load parent tables before the tables whose foreign keys refer to them. A `LOCAL` load does not stop on a row that breaks a foreign key. It skips the row, counts it in `Skipped`, and raises warning 1452, so check that `Skipped` is 0 and run `SHOW WARNINGS` when it is not.
 
 ## Data Type Mapping
 

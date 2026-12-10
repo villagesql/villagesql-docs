@@ -1,7 +1,7 @@
 ---
-title: "MySQL 中的存储过程"
+title: "MySQL 存储过程：创建、调用、列出和删除"
 sidebarTitle: "编写存储过程"
-description: "MySQL 存储过程的工作方式：CREATE PROCEDURE 语法、IN/OUT/INOUT 参数、局部变量、控制流、游标，以及存储过程何时有益、何时有害。"
+description: "用 CREATE PROCEDURE 和 DELIMITER 编写 MySQL 存储过程，传递 IN 和 OUT 参数，用 CALL 运行它，并列出、修改和删除过程。还介绍错误处理、游标，以及何时使用存储过程。"
 keywords: "mysql stored procedure, mysql create procedure, mysql stored procedure example, mysql procedure parameters, mysql procedure vs function, mysql call procedure, mysql delimiter"
 ---
 
@@ -9,11 +9,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-存储过程是在服务器上运行的、具名的 SQL 代码块。您调用它一次，它就执行其中包含的所有语句。代码存放在数据库中，而不是在您的应用程序中。
+存储过程是具名的 SQL 代码块，由服务器存储，并在您 `CALL` 它时运行。一次 `CALL` 会运行过程内的每一条语句，代码存放在数据库中，而不是在您的应用程序中。在 `mysql` 客户端中，请用 `DELIMITER` 命令包裹 `CREATE PROCEDURE`，这样过程体内的分号就不会提前结束语句。
 
 ## 创建存储过程 {#creating-a-stored-procedure}
 
-MySQL 使用 `DELIMITER` 来更改语句终止符，这样过程体内的 `;` 就不会提前结束 `CREATE PROCEDURE` 语句。
+`DELIMITER $$` 把语句终止符改为 `$$`，`DELIMITER ;` 在过程之后把它改回来：
 
 ```sql
 DELIMITER $$
@@ -33,18 +33,6 @@ DELIMITER ;
 
 ```sql
 CALL get_active_users();
-```
-
-删除它：
-
-```sql
-DROP PROCEDURE IF EXISTS get_active_users;
-```
-
-查看它的定义：
-
-```sql
-SHOW CREATE PROCEDURE get_active_users\G
 ```
 
 ## 参数 {#parameters}
@@ -79,6 +67,83 @@ DELIMITER ;
 CALL get_user_count('active', @count);
 SELECT @count;
 ```
+
+## 列出、修改和删除过程 {#list-change-and-drop-procedures}
+
+用 `SHOW PROCEDURE STATUS` 列出一个数据库中的过程。它为每个过程返回一行，包含定义者、创建和修改时间，以及安全类型：
+
+```sql
+SHOW PROCEDURE STATUS WHERE Db = 'mydb';
+```
+
+要自己选择列，请改为查询 `information_schema.ROUTINES`：
+
+```sql
+SELECT ROUTINE_NAME, CREATED, LAST_ALTERED
+FROM information_schema.ROUTINES
+WHERE ROUTINE_TYPE = 'PROCEDURE' AND ROUTINE_SCHEMA = 'mydb';
+```
+
+```text
++------------------+---------------------+---------------------+
+| ROUTINE_NAME     | CREATED             | LAST_ALTERED        |
++------------------+---------------------+---------------------+
+| get_active_users | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
+| get_user_count   | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
++------------------+---------------------+---------------------+
+```
+
+`SHOW CREATE PROCEDURE` 返回完整的定义，包括创建过程时生效的 `sql_mode`：
+
+```sql
+SHOW CREATE PROCEDURE get_user_count\G
+```
+
+```text
+*************************** 1. row ***************************
+           Procedure: get_user_count
+            sql_mode: ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+    Create Procedure: CREATE DEFINER=`root`@`localhost` PROCEDURE `get_user_count`(
+    IN  p_status  VARCHAR(20),
+    OUT p_count   INT
+)
+BEGIN
+    SELECT COUNT(*) INTO p_count
+    FROM users
+    WHERE status = p_status;
+END
+character_set_client: latin1
+collation_connection: latin1_swedish_ci
+  Database Collation: utf8mb4_0900_ai_ci
+```
+
+`ALTER PROCEDURE` 只修改过程的特性，例如它的注释和 `SQL SECURITY` 设置：
+
+```sql
+ALTER PROCEDURE get_active_users
+    COMMENT 'Active users, sorted by name'
+    SQL SECURITY INVOKER;
+```
+
+`ALTER PROCEDURE` 不接受新的过程体或新的参数，MySQL 也不支持 `CREATE OR REPLACE PROCEDURE`。这两种尝试都会失败并报 `ERROR 1064 (42000)`，即语法错误。第二条同名的 `CREATE PROCEDURE` 会失败并报 `ERROR 1304 (42000): PROCEDURE get_active_users already exists`。要修改过程体，请删除该过程并重新创建它：
+
+```sql
+DROP PROCEDURE IF EXISTS get_active_users;
+
+DELIMITER $$
+
+CREATE PROCEDURE get_active_users()
+BEGIN
+    SELECT id, name
+    FROM users
+    WHERE status = 'active'
+    ORDER BY name;
+END$$
+
+DELIMITER ;
+```
+
+有了 `IF EXISTS`，过程不存在时运行 `DROP` 也是安全的：这时 MySQL 发出一条 Note 级别的提示 `1305 PROCEDURE mydb.get_active_users does not exist`，而不是错误。`DROP` 加 `CREATE` 还会移除该过程上的所有 `GRANT EXECUTE`，所以之后请重新授权。
 
 ## 局部变量 {#local-variables}
 
@@ -230,15 +295,16 @@ DELIMITER ;
 
 ## 何时使用存储过程 {#when-to-use-stored-procedures}
 
-存储过程在以下情况下有意义：
+**优点。** 存储过程在以下情况下有意义：
 - 强制执行无论哪个应用程序或用户运行查询都必须适用的业务规则
 - 减少多步骤操作的往返次数（复杂的批处理作业、数据迁移）
 - 授予用户执行特定操作的权限，而不暴露底层表（`GRANT EXECUTE ON PROCEDURE`）
 
-它们在以下情况下有害：
-- 逻辑经常变化 — 部署需要 ALTER PROCEDURE 或 DROP/重新创建
+**缺点。** 它们在以下情况下有害：
+- 逻辑经常变化：修改过程体需要 `DROP PROCEDURE` 和 `CREATE PROCEDURE`，因为 `ALTER PROCEDURE` 只修改特性
 - 需要调试 — 没有调试器，只有基于 SIGNAL 的日志记录
 - 可移植性很重要 — 存储过程语法是 MySQL 特有的
+- 代码审查和版本控制很重要，因为代码存放在数据库中，您要把它与应用程序分开部署
 
 ## 常见问题 {#frequently-asked-questions}
 
@@ -258,16 +324,6 @@ DELIMITER ;
 ```
 
 一个过程内的多条 `SELECT` 语句会发送多个结果集。大多数客户端能处理这种情况，但有些 ORM 不能。
-
-#### 如何查看数据库中的所有存储过程？ {#how-do-i-see-all-stored-procedures-in-a-database}
-
-```sql
-SHOW PROCEDURE STATUS WHERE Db = 'mydb';
--- or
-SELECT routine_name, created, last_altered
-FROM information_schema.routines
-WHERE routine_type = 'PROCEDURE' AND routine_schema = 'mydb';
-```
 
 ## 故障排除 {#troubleshooting}
 

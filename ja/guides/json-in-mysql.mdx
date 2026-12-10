@@ -1,7 +1,7 @@
 ---
-title: "MySQL の JSON"
+title: "MySQL の JSON: JSON の格納、クエリ、インデックス化、エクスポート"
 sidebarTitle: "JSON データの格納"
-description: "MySQL で JSON データを格納、クエリ、インデックス化する方法: JSON 列型、パス式、JSON 関数、および生成列で JSON フィールドにインデックスを作成する方法。"
+description: "JSON 列型、パス式、JSON_SET、および生成列を使って、MySQL で JSON を格納、クエリ、インデックス化します。JSON_OBJECT と JSON_ARRAYAGG で行を JSON としてエクスポートし、JSON_TABLE で JSON を行に戻します。"
 keywords: "mysql json, mysql json column, mysql json_extract, mysql json path, mysql json functions, mysql json index, mysql json generated column"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL のネイティブな `JSON` 列型は、挿入時に JSON を検証し、効率的にアクセスできるようバイナリ形式で格納し、ドキュメント全体を解析せずに個々のフィールドを読み書きするための一連の関数を提供します。
+MySQL にはネイティブな `JSON` 列型があり、挿入時に JSON を検証してバイナリ形式で格納するため、ドキュメント全体を解析せずに個々のフィールドを読み書きできます。フィールドは `->` または `JSON_EXTRACT()` で読み取り、`JSON_SET()` で変更します。通常の行を JSON としてエクスポートするには `JSON_OBJECT()` と `JSON_ARRAYAGG()` で JSON を組み立て、JSON 配列を行に戻すには `JSON_TABLE()` を使います。
 
 ## JSON の格納 {#storing-json}
 
@@ -67,6 +67,110 @@ WHERE JSON_CONTAINS(attributes -> '$.tags', '"portable"');
 ```
 
 `->>` は文字列を返すため、明示的にキャストしない限り、（`16` ではなく）`'16'` と比較するのが正しい書き方です。キャストする場合は `CAST(attributes ->> '$.ram_gb' AS UNSIGNED)` とします。
+
+## 行を JSON に変換する {#convert-rows-to-json}
+
+`JSON_OBJECT()` はキーと値のペアのリストから 1 つの JSON オブジェクトを組み立て、`JSON_ARRAYAGG()` は行ごとに 1 つの値を集めて JSON 配列にします。この 2 つを組み合わせると、アプリケーションコードなしでクエリ結果を JSON としてエクスポートできます。このセクションの例では、ノートパソコンに加えて 2 つ目の製品を使います。
+
+```sql
+INSERT INTO products (name, attributes) VALUES (
+    'Monitor',
+    '{"brand": "Zenith", "size_in": 27, "tags": ["4k"]}'
+);
+```
+
+行ごとに 1 つのオブジェクト:
+
+```sql
+SELECT JSON_OBJECT('id', id, 'name', name) AS product FROM products;
+```
+
+```text
++------------------------------+
+| product                      |
++------------------------------+
+| {"id": 1, "name": "Laptop"}  |
+| {"id": 2, "name": "Monitor"} |
++------------------------------+
+```
+
+結果セット全体を 1 つの JSON 配列として:
+
+```sql
+SELECT JSON_ARRAYAGG(JSON_OBJECT('id', id, 'name', name)) AS products FROM products;
+```
+
+```text
++-------------------------------------------------------------+
+| products                                                    |
++-------------------------------------------------------------+
+| [{"id": 1, "name": "Laptop"}, {"id": 2, "name": "Monitor"}] |
++-------------------------------------------------------------+
+```
+
+値そのものを JSON にすることもでき、その場合は入れ子になります。ここでは、`->` が `tags` 配列を JSON のまま渡し、`->>` がブランドをプレーンな文字列として渡します。
+
+```sql
+SELECT JSON_OBJECT(
+    'name',  name,
+    'brand', attributes ->> '$.brand',
+    'tags',  attributes -> '$.tags'
+) AS product FROM products;
+```
+
+```text
++------------------------------------------------------------------+
+| product                                                          |
++------------------------------------------------------------------+
+| {"name": "Laptop", "tags": ["portable", "pro"], "brand": "Acme"} |
+| {"name": "Monitor", "tags": ["4k"], "brand": "Zenith"}           |
++------------------------------------------------------------------+
+```
+
+MySQL は JSON オブジェクトのキーを独自の順序で並べ替えるため、出力のキーがクエリでの順序どおりになるとは限りません。
+
+## JSON を行に変換する {#convert-json-to-rows}
+
+`JSON_TABLE()` はその逆を行います。JSON ドキュメントを読み取り、選択、結合、フィルタリングができる行と型付きの列を返します。各列は、行のパスからの相対パスを指定します。次のクエリは、各製品のタグごとに 1 行を返します。
+
+```sql
+SELECT p.name, t.tag
+FROM products AS p,
+     JSON_TABLE(p.attributes, '$.tags[*]' COLUMNS (tag VARCHAR(20) PATH '$')) AS t;
+```
+
+```text
++---------+----------+
+| name    | tag      |
++---------+----------+
+| Laptop  | portable |
+| Laptop  | pro      |
+| Monitor | 4k       |
++---------+----------+
+```
+
+`JSON_TABLE()` は、アプリケーションが送るオブジェクトの配列のような JSON リテラルも読み取ります。`FOR ORDINALITY` は行に番号を振ります。
+
+```sql
+SELECT *
+FROM JSON_TABLE(
+    '[{"sku": "A-1", "qty": 2}, {"sku": "B-7", "qty": 5}]',
+    '$[*]' COLUMNS (
+        row_num FOR ORDINALITY,
+        sku     VARCHAR(10) PATH '$.sku',
+        qty     INT         PATH '$.qty'
+    )
+) AS items;
+```
+
+```text
++---------+------+------+
+| row_num | sku  | qty  |
++---------+------+------+
+|       1 | A-1  |    2 |
+|       2 | B-7  |    5 |
++---------+------+------+
+```
 
 ## JSON の変更 {#modifying-json}
 

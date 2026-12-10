@@ -1,7 +1,7 @@
 ---
-title: "MySQL のストアドプロシージャ"
+title: "MySQL のストアドプロシージャ: 作成、呼び出し、一覧表示、削除"
 sidebarTitle: "ストアドプロシージャを書く"
-description: "MySQL のストアドプロシージャの仕組み: CREATE PROCEDURE の構文、IN/OUT/INOUT パラメータ、ローカル変数、制御フロー、カーソル、およびストアドプロシージャが役立つ場合と害になる場合。"
+description: "CREATE PROCEDURE と DELIMITER で MySQL のストアドプロシージャを書き、IN と OUT のパラメータを渡し、CALL で実行し、プロシージャを一覧表示、変更、削除します。エラー処理、カーソル、および使うべき場合も扱います。"
 keywords: "mysql stored procedure, mysql create procedure, mysql stored procedure example, mysql procedure parameters, mysql procedure vs function, mysql call procedure, mysql delimiter"
 ---
 
@@ -9,11 +9,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-ストアドプロシージャは、サーバー上で実行される名前付きの SQL ブロックです。一度呼び出すと、その中にあるすべてのステートメントが実行されます。コードはアプリケーションではなくデータベースにあります。
+ストアドプロシージャは、サーバーが保存し、`CALL` したときに実行する名前付きの SQL ブロックです。1 回の `CALL` でプロシージャ内のすべてのステートメントが実行され、コードはアプリケーションではなくデータベースにあります。`mysql` クライアントでは、本体の中のセミコロンがステートメントを途中で終わらせないように、`CREATE PROCEDURE` を `DELIMITER` コマンドで囲みます。
 
 ## ストアドプロシージャの作成 {#creating-a-stored-procedure}
 
-MySQL は `DELIMITER` を使ってステートメントの終端文字を変更し、プロシージャ本体の中の `;` が `CREATE PROCEDURE` ステートメントを途中で終わらせないようにします。
+`DELIMITER $$` はステートメントの終端文字を `$$` に変更し、`DELIMITER ;` はプロシージャの後でそれを元に戻します。
 
 ```sql
 DELIMITER $$
@@ -33,18 +33,6 @@ DELIMITER ;
 
 ```sql
 CALL get_active_users();
-```
-
-削除します。
-
-```sql
-DROP PROCEDURE IF EXISTS get_active_users;
-```
-
-定義を表示します。
-
-```sql
-SHOW CREATE PROCEDURE get_active_users\G
 ```
 
 ## パラメータ {#parameters}
@@ -79,6 +67,83 @@ DELIMITER ;
 CALL get_user_count('active', @count);
 SELECT @count;
 ```
+
+## プロシージャの一覧表示、変更、削除 {#list-change-and-drop-procedures}
+
+1 つのデータベース内のプロシージャは `SHOW PROCEDURE STATUS` で一覧表示します。プロシージャごとに 1 行を返し、定義者、作成時刻と変更時刻、およびセキュリティタイプを含みます。
+
+```sql
+SHOW PROCEDURE STATUS WHERE Db = 'mydb';
+```
+
+列を選ぶには、代わりに `information_schema.ROUTINES` をクエリします。
+
+```sql
+SELECT ROUTINE_NAME, CREATED, LAST_ALTERED
+FROM information_schema.ROUTINES
+WHERE ROUTINE_TYPE = 'PROCEDURE' AND ROUTINE_SCHEMA = 'mydb';
+```
+
+```text
++------------------+---------------------+---------------------+
+| ROUTINE_NAME     | CREATED             | LAST_ALTERED        |
++------------------+---------------------+---------------------+
+| get_active_users | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
+| get_user_count   | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
++------------------+---------------------+---------------------+
+```
+
+`SHOW CREATE PROCEDURE` は、プロシージャの作成時に有効だった `sql_mode` を含む、完全な定義を返します。
+
+```sql
+SHOW CREATE PROCEDURE get_user_count\G
+```
+
+```text
+*************************** 1. row ***************************
+           Procedure: get_user_count
+            sql_mode: ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+    Create Procedure: CREATE DEFINER=`root`@`localhost` PROCEDURE `get_user_count`(
+    IN  p_status  VARCHAR(20),
+    OUT p_count   INT
+)
+BEGIN
+    SELECT COUNT(*) INTO p_count
+    FROM users
+    WHERE status = p_status;
+END
+character_set_client: latin1
+collation_connection: latin1_swedish_ci
+  Database Collation: utf8mb4_0900_ai_ci
+```
+
+`ALTER PROCEDURE` は、コメントや `SQL SECURITY` の設定など、プロシージャの特性だけを変更します。
+
+```sql
+ALTER PROCEDURE get_active_users
+    COMMENT 'Active users, sorted by name'
+    SQL SECURITY INVOKER;
+```
+
+`ALTER PROCEDURE` は新しい本体や新しいパラメータを受け付けず、MySQL は `CREATE OR REPLACE PROCEDURE` をサポートしません。どちらを試みても、構文エラーである `ERROR 1064 (42000)` で失敗します。同じ名前で 2 回目の `CREATE PROCEDURE` を実行すると、`ERROR 1304 (42000): PROCEDURE get_active_users already exists` で失敗します。本体を変更するには、プロシージャを削除して作成し直します。
+
+```sql
+DROP PROCEDURE IF EXISTS get_active_users;
+
+DELIMITER $$
+
+CREATE PROCEDURE get_active_users()
+BEGIN
+    SELECT id, name
+    FROM users
+    WHERE status = 'active'
+    ORDER BY name;
+END$$
+
+DELIMITER ;
+```
+
+`IF EXISTS` を付けると、プロシージャが存在しないときでも `DROP` を安全に実行できます。その場合、MySQL はエラーではなくノート `1305 PROCEDURE mydb.get_active_users does not exist` を発生させます。`DROP` と `CREATE` を行うと、そのプロシージャに対する `GRANT EXECUTE` もすべて削除されるため、後で付与し直してください。
 
 ## ローカル変数 {#local-variables}
 
@@ -230,15 +295,16 @@ DELIMITER ;
 
 ## ストアドプロシージャを使うべき場合 {#when-to-use-stored-procedures}
 
-ストアドプロシージャが適しているのは次の場合です。
+**利点。** ストアドプロシージャが適しているのは次の場合です。
 - どのアプリケーションやユーザーがクエリを実行するかに関係なく適用しなければならないビジネスルールを強制する
 - 複数ステップの操作(複雑なバッチジョブ、データ移行)の往復を減らす
 - 基礎となるテーブルを公開せずに、ユーザーに特定の操作へのアクセスを許可する(`GRANT EXECUTE ON PROCEDURE`)
 
-害になるのは次の場合です。
-- ロジックが頻繁に変わる — デプロイに ALTER PROCEDURE または DROP と再作成が必要になる
+**欠点。** 害になるのは次の場合です。
+- ロジックが頻繁に変わる: `ALTER PROCEDURE` は特性しか変更しないため、本体の変更には `DROP PROCEDURE` と `CREATE PROCEDURE` が必要になる
 - デバッグが必要 — デバッガーはなく、SIGNAL ベースのログ出力のみ
 - 移植性が重要 — ストアドプロシージャの構文は MySQL 固有
+- コードレビューとバージョン管理が重要。コードはデータベースにあり、アプリケーションとは別にデプロイするため
 
 ## よくある質問 {#frequently-asked-questions}
 
@@ -258,16 +324,6 @@ DELIMITER ;
 ```
 
 1 つのプロシージャ内の複数の `SELECT` ステートメントは、複数の結果セットを送ります。ほとんどのクライアントはこれを処理できますが、一部の ORM は処理できません。
-
-#### データベース内のすべてのストアドプロシージャを確認するには? {#how-do-i-see-all-stored-procedures-in-a-database}
-
-```sql
-SHOW PROCEDURE STATUS WHERE Db = 'mydb';
--- or
-SELECT routine_name, created, last_altered
-FROM information_schema.routines
-WHERE routine_type = 'PROCEDURE' AND routine_schema = 'mydb';
-```
 
 ## トラブルシューティング {#troubleshooting}
 
