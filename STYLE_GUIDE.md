@@ -157,6 +157,17 @@ Use these terms exactly. Getting them wrong is a factual error, not a style nit.
 *MySQL*, *InnoDB*. Type names as the server spells them: `TVECTOR(3)`,
 `VECTOR(1536)`. SQL keywords uppercase.
 
+**Product names:** *VillageSQL* is the company, and it is also the name of the
+cloud service. *VillageSQL Server* is the open source server: the software that
+you install, run, build, upgrade, and connect to, its releases, and its builds,
+written "VillageSQL Server for MySQL 8.4", "VillageSQL Server for MySQL 9.7", and
+"VillageSQL Server for Percona Server 8.4" (never "on MySQL 9.7"). Describe it as
+"VillageSQL Server is a drop-in replacement for MySQL with extensions". These names
+keep plain *VillageSQL*: the VillageSQL team, VillageSQL extensions, the
+VillageSQL Extension Framework, the VillageSQL C++ and Rust SDKs, the installer,
+and the `villagesql` command. Translated pages write "VillageSQL Server" in Latin
+script.
+
 **Framings to get right** (these have been corrected before, so don't reintroduce
 the wrong version):
 
