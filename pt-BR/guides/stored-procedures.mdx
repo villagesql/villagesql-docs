@@ -1,7 +1,7 @@
 ---
-title: "Stored Procedures no MySQL"
+title: "Stored Procedures no MySQL: Crie, Chame, Liste e Descarte"
 sidebarTitle: "Escrevendo Stored Procedures"
-description: "Como funcionam as stored procedures do MySQL: sintaxe do CREATE PROCEDURE, parâmetros IN/OUT/INOUT, variáveis locais, fluxo de controle, cursores e quando as stored procedures ajudam ou atrapalham."
+description: "Escreva uma stored procedure do MySQL com CREATE PROCEDURE e DELIMITER, passe parâmetros IN e OUT, execute-a com CALL, e liste, altere e descarte procedures. Também cobre tratamento de erros, cursores e quando usá-las."
 keywords: "mysql stored procedure, mysql create procedure, mysql stored procedure example, mysql procedure parameters, mysql procedure vs function, mysql call procedure, mysql delimiter"
 ---
 
@@ -9,11 +9,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-Uma stored procedure é um bloco nomeado de SQL que é executado no servidor. Você a chama uma vez e ela executa quantas instruções estiverem dentro dela. O código fica no banco de dados, não na sua aplicação.
+Uma stored procedure é um bloco nomeado de SQL que o servidor armazena e executa quando você a chama com `CALL`. Um único `CALL` executa todas as instruções dentro da procedure, e o código fica no banco de dados em vez de na sua aplicação. No cliente `mysql`, envolva o `CREATE PROCEDURE` em comandos `DELIMITER`, para que os ponto e vírgulas dentro do corpo não encerrem a instrução antes da hora.
 
 ## Criando uma Stored Procedure {#creating-a-stored-procedure}
 
-O MySQL usa `DELIMITER` para mudar o terminador de instrução, de modo que o `;` dentro do corpo da procedure não encerre a instrução `CREATE PROCEDURE` antes da hora.
+`DELIMITER $$` muda o terminador de instrução para `$$`, e `DELIMITER ;` o muda de volta depois da procedure:
 
 ```sql
 DELIMITER $$
@@ -33,18 +33,6 @@ Chame-a com `CALL`:
 
 ```sql
 CALL get_active_users();
-```
-
-Descarte-a:
-
-```sql
-DROP PROCEDURE IF EXISTS get_active_users;
-```
-
-Veja sua definição:
-
-```sql
-SHOW CREATE PROCEDURE get_active_users\G
 ```
 
 ## Parâmetros {#parameters}
@@ -79,6 +67,83 @@ Chame-a com uma variável definida pelo usuário para os parâmetros `OUT`:
 CALL get_user_count('active', @count);
 SELECT @count;
 ```
+
+## Listar, Alterar e Descartar Procedures {#list-change-and-drop-procedures}
+
+Liste as procedures de um banco de dados com `SHOW PROCEDURE STATUS`. Ele retorna uma linha por procedure, com o definer, os horários de criação e de modificação, e o tipo de segurança:
+
+```sql
+SHOW PROCEDURE STATUS WHERE Db = 'mydb';
+```
+
+Para escolher as colunas, consulte `information_schema.ROUTINES`:
+
+```sql
+SELECT ROUTINE_NAME, CREATED, LAST_ALTERED
+FROM information_schema.ROUTINES
+WHERE ROUTINE_TYPE = 'PROCEDURE' AND ROUTINE_SCHEMA = 'mydb';
+```
+
+```text
++------------------+---------------------+---------------------+
+| ROUTINE_NAME     | CREATED             | LAST_ALTERED        |
++------------------+---------------------+---------------------+
+| get_active_users | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
+| get_user_count   | 2026-12-01 22:03:13 | 2026-12-01 22:03:13 |
++------------------+---------------------+---------------------+
+```
+
+`SHOW CREATE PROCEDURE` retorna a definição completa, incluindo o `sql_mode` que estava em vigor quando a procedure foi criada:
+
+```sql
+SHOW CREATE PROCEDURE get_user_count\G
+```
+
+```text
+*************************** 1. row ***************************
+           Procedure: get_user_count
+            sql_mode: ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+    Create Procedure: CREATE DEFINER=`root`@`localhost` PROCEDURE `get_user_count`(
+    IN  p_status  VARCHAR(20),
+    OUT p_count   INT
+)
+BEGIN
+    SELECT COUNT(*) INTO p_count
+    FROM users
+    WHERE status = p_status;
+END
+character_set_client: latin1
+collation_connection: latin1_swedish_ci
+  Database Collation: utf8mb4_0900_ai_ci
+```
+
+`ALTER PROCEDURE` altera apenas as características de uma procedure, como o comentário e a configuração de `SQL SECURITY`:
+
+```sql
+ALTER PROCEDURE get_active_users
+    COMMENT 'Active users, sorted by name'
+    SQL SECURITY INVOKER;
+```
+
+`ALTER PROCEDURE` não aceita um corpo novo nem parâmetros novos, e o MySQL não suporta `CREATE OR REPLACE PROCEDURE`. As duas tentativas falham com `ERROR 1064 (42000)`, um erro de sintaxe. Um segundo `CREATE PROCEDURE` com o mesmo nome falha com `ERROR 1304 (42000): PROCEDURE get_active_users already exists`. Para alterar o corpo, descarte a procedure e crie-a de novo:
+
+```sql
+DROP PROCEDURE IF EXISTS get_active_users;
+
+DELIMITER $$
+
+CREATE PROCEDURE get_active_users()
+BEGIN
+    SELECT id, name
+    FROM users
+    WHERE status = 'active'
+    ORDER BY name;
+END$$
+
+DELIMITER ;
+```
+
+`IF EXISTS` torna o `DROP` seguro de executar quando a procedure não existe: o MySQL então gera uma nota, `1305 PROCEDURE mydb.get_active_users does not exist`, em vez de um erro. Um `DROP` seguido de `CREATE` também remove qualquer `GRANT EXECUTE` sobre a procedure, então conceda-o de novo depois.
 
 ## Variáveis Locais {#local-variables}
 
@@ -230,15 +295,16 @@ Use uma função quando precisar incorporar a lógica em uma expressão SQL. Use
 
 ## Quando Usar Stored Procedures {#when-to-use-stored-procedures}
 
-As stored procedures fazem sentido quando:
+**Prós.** As stored procedures fazem sentido quando:
 - Impõem regras de negócio que devem valer independentemente de qual aplicação ou usuário executa a consulta
 - Reduzem idas e vindas em operações de várias etapas (jobs em lote complexos, migrações de dados)
 - Concedem aos usuários acesso a operações específicas sem expor as tabelas subjacentes (`GRANT EXECUTE ON PROCEDURE`)
 
-Elas atrapalham quando:
-- A lógica muda com frequência — as implantações exigem ALTER PROCEDURE ou DROP/recriação
+**Contras.** Elas atrapalham quando:
+- A lógica muda com frequência: uma mudança no corpo exige `DROP PROCEDURE` e `CREATE PROCEDURE`, porque `ALTER PROCEDURE` altera apenas as características
 - A depuração é necessária — não há depurador, apenas logging baseado em SIGNAL
 - A portabilidade importa — a sintaxe de stored procedures é específica do MySQL
+- A revisão de código e o controle de versão importam, porque o código fica no banco de dados e você o implanta separadamente da aplicação
 
 ## Perguntas Frequentes {#frequently-asked-questions}
 
@@ -258,16 +324,6 @@ DELIMITER ;
 ```
 
 Várias instruções `SELECT` dentro de uma procedure enviam vários conjuntos de resultados. A maioria dos clientes lida com isso, mas alguns ORMs não.
-
-#### Como vejo todas as stored procedures de um banco de dados? {#how-do-i-see-all-stored-procedures-in-a-database}
-
-```sql
-SHOW PROCEDURE STATUS WHERE Db = 'mydb';
--- or
-SELECT routine_name, created, last_altered
-FROM information_schema.routines
-WHERE routine_type = 'PROCEDURE' AND routine_schema = 'mydb';
-```
 
 ## Solução de Problemas {#troubleshooting}
 
