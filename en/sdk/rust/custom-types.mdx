@@ -50,6 +50,31 @@ villagesql::custom_type!(
 `type_name`, `persisted_length`, `max_decode_buffer_length`, `encode`, `decode`, and `compare` are required. `hash` is optional but recommended, because correct `GROUP BY`, `DISTINCT`, and set operations depend on it. Give the type a default one way or the other: `default` for a value you can write as a literal, `intrinsic_default_fn` for one the extension has to compute. Setting both makes `INSTALL EXTENSION` fail. Setting neither makes the server encode the empty string, so the first statement that names the type fails when `encode` rejects the empty string or returns the wrong number of bytes.
 
 <Info>
+**Changed in 0.0.9-dev.** For a fixed-length type, `encode` must return exactly
+`persisted_length` bytes on every call, not only at type initialization. A
+different length raises `ERROR 3219 (HY000): Encode for custom type '<type>'
+returned <N> bytes; expected <M> bytes` and aborts the statement outright,
+whatever the SQL mode. This is a separate failure from `encode` returning
+`Err`: `Err` is the author's own rejection of a bad value, which the server
+turns into the `ER_TRUNCATED_WRONG_VALUE_FOR_FIELD` warning or error (1366);
+a wrong length is the server rejecting what `encode` returned as `Ok`, and
+it is always a hard error.
+</Info>
+
+<Info>
+`encode` must read back exactly what `decode` writes: calling `encode` on
+`decode`'s output returns the same bytes, for every stored value. The server
+relies on this — a view stores a literal of the type as `decode`'s text and
+runs `encode` on that text every time the view is used, and `mysqldump`
+writes each value as that text for the restore to read. A type whose `decode`
+prints too few digits for a floating-point value, for example, makes a view
+compare against a different value or a restore store a different value, with
+no error. The text persists in a view or a dump across an extension update,
+so a later version's `encode` must still read the text an earlier version's
+`decode` wrote.
+</Info>
+
+<Info>
 The server converts a string to utf8mb4 before calling `encode`, because `encode` parses its `&str` as text. A string that is already utf8mb4, or that carries the binary charset, reaches `encode` unchanged. This happens wherever the server turns a string into a value of the type: storing it into a column, comparing a string literal against the type or passing one as its value, and binding a prepared-statement parameter. A direct SQL call to the type's generated `TYPE::from_string()` function follows the same rule: this crate always negotiates VEF Protocol 3, so the argument always arrives exactly as sent, as raw bytes.
 </Info>
 
@@ -171,6 +196,12 @@ INSERT INTO t1 VALUES (6, '');
 ```
 ERROR 1366 (HY000) at line 1: Incorrect tag value: '' for column 't' at row 1
 ```
+
+That rejection is `tag_encode`'s own check, returned as `Err`. An `encode`
+that instead returns `Ok` with more than `max_persisted_length` bytes —
+skipping its own check — hits the same server-side length check described
+above, and fails with `ERROR 3219 (HY000): Encode for custom type '<type>'
+returned <N> bytes; expected 0..<M> bytes` instead of `ERROR 1366`.
 
 Give the type a default the same way as a fixed-length type (`default` or
 `intrinsic_default_fn`), except the encoded result only has to be between 1
