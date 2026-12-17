@@ -194,6 +194,17 @@ after the signature, before `buffer_size:`/`deterministic:`.
 </Info>
 
 <Info>
+**Changed in 0.0.9-dev.** A `String` or `Binary` result larger than
+`buffer_size:` does not fail the statement: the function reports the
+result's full length, the server grows the buffer to fit, and calls the
+function again for that row. Among plain functions, a `state:` row function
+is the exception: a second call would run its row logic twice on the same
+row, so an oversized result there is an error; size its buffer instead with
+`request_buffer_size` (see [Per-statement state](#per-statement-state)) in
+`prerun:`. Not yet in the published `villagesql` crate (0.0.7).
+</Info>
+
+<Info>
 **Changed in 0.0.9-dev.** A `String`-returning function can also set
 `max_result_length: N`. It sets the width, in characters, of the column that
 holds the result when the server stores it: a `GROUP BY`/`DISTINCT` temp table,
@@ -202,8 +213,8 @@ column from the argument width, so storing a longer result into it reports a
 truncation — an error in strict SQL mode outside `IGNORE`, a warning
 otherwise — rather than silently cutting it. This is separate from
 `buffer_size:`, which sizes the buffer that the function writes each result
-into; a result longer than `buffer_size:`
-fails the statement. The server caps it at `VEF_MAX_RESULT_LENGTH` (16
+into — see the note above on what happens when a result outgrows it. The
+server caps `max_result_length` at `VEF_MAX_RESULT_LENGTH` (16
 MiB). Setting it on a function that doesn't return `String` is refused when
 the extension installs. It needs a server that supports VEF Protocol 5
 (VillageSQL 0.0.8 or later) — on an older server the extension fails to
@@ -608,7 +619,11 @@ or bit literal such as `x'C0A80001'` is read through it as the type's binary
 form, and without it such a literal is an error. A `to_binary: fn(&[u8]) ->
 Result<Vec<u8>, String>` key is the inverse: it registers
 `<type>::to_binary(CUSTOM) -> BINARY`, a function the server never calls on
-its own — only an explicit call to it does. A type with either
+its own — only an explicit call to it does. Its result buffer starts sized
+to the argument's own stored size — `persisted_length`, or
+`max_persisted_length` for a variable-length type — and the server grows it
+and calls the function again if that still isn't enough, the same way an
+ordinary function's `buffer_size:` does (see above). A type with either
 key needs VEF Protocol 5, above the SDK's own floor of Protocol 3.
 `parameterized_type!` takes both keys too, as
 `fn(&[u8], &mut MaybeParams<P>) -> Result<Vec<u8>, String>` for
@@ -618,6 +633,27 @@ literal carries no column to read parameters from, while `to_binary:` reads
 an already-typed value and takes its resolved parameters directly. Neither
 key is yet in the published `villagesql` crate (0.0.7). See
 [Custom Types in Rust](/en/sdk/rust/custom-types) for a worked example.
+
+With both `from_binary:` and `to_binary:` given, `custom_type!` and
+`parameterized_type!` also accept `binary_primary: true`, right after
+`to_binary:` — giving it without both is a compile error. It makes the
+type's binary form its primary form, as for MySQL's `VECTOR`: a bare column
+of the type reaches the client in that form, labelled with the binary
+charset (63), so the form must also fit in `max_decode_buffer_length`. Any
+binary-charset value reaching the type — a hex or bit literal, a `_binary`
+string, a `VARBINARY` column, a binary-bound parameter — is then read
+through `from_binary`, where a plain `from_binary:` type without
+`binary_primary` reads only a hex or bit literal that way (see above); a
+value in a text charset is rejected:
+
+```
+ERROR HY000: Type '<extension>.<type>' takes its binary form; to give text, use <type>::from_string()
+```
+
+The choice is permanent: `ALTER EXTENSION ... VERSION` refuses a target
+version that turns `binary_primary` on or off for a type the extension
+keeps. `binary_primary: true` needs VEF Protocol 6, still in development.
+Not yet in the published `villagesql` crate (0.0.7).
 </Info>
 
 The `default` field is not a column default value; an omitted column is `NULL`. It supplies the string the server encodes when it initializes the type, and that happens the first time a statement names the type rather than when the extension installs. Give neither `default` nor `intrinsic_default_fn` and the server encodes the empty string instead. Either way, an encode that returns `Err` fails that statement and leaves the type unusable:
