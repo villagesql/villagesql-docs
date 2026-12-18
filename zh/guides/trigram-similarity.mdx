@@ -1,7 +1,7 @@
 ---
 title: "MySQL 中的三元组相似度搜索"
 sidebarTitle: "三元组相似度"
-description: "如何使用 VillageSQL 的 vsql_trgm 扩展在 MySQL 中查找相似字符串——基于三元组模型的相似度评分、模糊匹配和单词级相似度。"
+description: "用 VillageSQL 的 vsql_trgm 扩展在 MySQL 中按三元组计算字符串相似度，得到 0 到 1 之间的连续分数，用于排序和过滤。本指南讲解三元组如何生成，trgm_similarity、trgm_similar 和 trgm_distance 等函数，在表中查找近似匹配，单词相似度，以及已知限制。"
 keywords: "mysql trigram similarity, mysql fuzzy search, mysql similar strings, mysql pg_trgm, vsql_trgm, mysql text similarity"
 ---
 
@@ -13,11 +13,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
   本指南需要 VillageSQL 0.0.4 或更高版本。
 </Note>
 
-MySQL 内置的字符串函数——`LIKE`、`SOUNDEX`、`LEVENSHTEIN`——可以完成基本匹配，但它们都无法给出一个可以用来排序或设定阈值的连续相似度分数。VillageSQL 的 `vsql_trgm` 扩展增加了基于三元组的相似度：一个介于 0 和 1 之间的数字，用来衡量两个字符串有多相似，因此您可以在一条查询中对结果排序并按相似度过滤。
+MySQL 内置的字符串函数——`LIKE` 和 `SOUNDEX`——可以完成基本匹配，但它们都无法给出一个可以用来排序或设定阈值的连续相似度分数。VillageSQL 的 `vsql_trgm` 扩展增加了基于三元组的相似度：一个介于 0 和 1 之间的数字，用来衡量两个字符串有多相似，因此您可以在一条查询中对结果排序并按相似度过滤。
 
 ## 三元组的工作原理 {#how-trigrams-work}
 
-三元组是由 3 个连续字符组成的一组。`vsql_trgm` 将输入转为小写，按非字母数字字符拆分，在每个单词前面补两个空格、后面补一个空格，然后在每个补齐后的单词上滑动一个 3 字符的窗口。相似度是两个输入共有的三元组数量，除以两者合计的不同三元组数量——即它们并集的大小，而不是较大集合的大小。
+三元组是由 3 个连续字符组成的一组。`vsql_trgm` 将输入转为小写，按每一个不是 ASCII 字母或数字的字符拆分，在每个单词前面补两个空格、后面补一个空格，然后在每个补齐后的单词上滑动一个 3 字符的窗口。相似度是两个输入共有的三元组数量，除以两者合计的不同三元组数量——即它们并集的大小，而不是较大集合的大小。
 
 ```
 "cat" → pad to "  cat " → ["  c", " ca", "cat", "at "]
@@ -25,7 +25,11 @@ MySQL 内置的字符串函数——`LIKE`、`SOUNDEX`、`LEVENSHTEIN`——可�
 shared: 2, union: 4 + 4 − 2 = 6 → similarity 0.333
 ```
 
-关于多单词字符串有两点需要了解：它们在处理前会被**转为小写**，因此 `"Cat"` 和 `"cat"` 产生相同的三元组。它们还会**按非字母数字字符拆分**，因此每个单词会被独立补齐并生成三元组——`"hello world"` 分别从 `"  hello "` 和 `"  world "` 生成三元组，而不是从一个补齐后的整体字符串生成。不存在 `"o w"` 或 `" wo"` 这样的三元组。
+关于多单词字符串有两点需要了解：它们在处理前会被**转为小写**，因此 `"Cat"` 和 `"cat"` 产生相同的三元组。它们还会**按不是 ASCII 字母或数字的字符拆分**，因此每个单词会被独立补齐并生成三元组——`"hello world"` 分别从 `"  hello "` 和 `"  world "` 生成三元组，而不是从一个补齐后的整体字符串生成。不存在 `"o w"` 这样的三元组。
+
+<Info>
+**在 0.0.9-dev 中变更。** `vsql_trgm` 0.0.6 基于完整的 Unicode 字符而不是字节来构建三元组。单词是由 Unicode 字母、组合记号和十进制数字组成的连续序列，因此 `数据库`、`José` 和 `привет` 这样的非 ASCII 文本可以正确生成三元组，并且采用简单的一对一 Unicode 小写转换——`'ПРИВЕТ'` 与 `'привет'` 匹配，但 `Σ` 只会转为小写 `σ`，绝不会转为词尾形式 `ς`。此版本需要 VillageSQL 0.0.8 或更高版本：此时服务器会先将每个参数转换为 `utf8mb4`，并且非有效 UTF-8 的 VARBINARY 值会使整个查询失败并返回 `ERROR 3854`。
+</Info>
 
 相似度的范围从 0（没有共同之处）到 1（完全相同）。
 
@@ -73,19 +77,35 @@ SELECT vsql_trgm.trgm_distance('mysql', 'mysqk');  -- 0.5
 
 ## 在表中查找近似匹配 {#finding-near-matches-in-a-table}
 
-最常见的用法：查找与搜索词相似的行。
+最常见的用法是查找与搜索词相似的行。搜索词通常是一个词，而产品名称由多个词组成，因此用 `trgm_word_similarity` 将搜索词与每个名称中最接近的部分进行比较并打分：
 
 ```sql
+CREATE TABLE products (name VARCHAR(100));
+INSERT INTO products VALUES
+    ('Adidas Ultraboost Running Shoes'), ('Adidas Samba'),
+    ('Addidas Superstar'), ('Adidos Gazelle'), ('Nike Air Max');
+
 SELECT
     name,
-    vsql_trgm.trgm_similarity(name, 'adidas') AS score
+    vsql_trgm.trgm_word_similarity('adidas', name) AS score
 FROM products
-WHERE vsql_trgm.trgm_similarity(name, 'adidas') > 0.3
+WHERE vsql_trgm.trgm_word_similarity('adidas', name) >= 0.5
 ORDER BY score DESC
 LIMIT 10;
 ```
 
-这可以处理拼写错误、替代拼写和部分匹配——这些都是 `LIKE '%adidas%'` 会漏掉的情况。
+```
++---------------------------------+--------------------+
+| name                            | score              |
++---------------------------------+--------------------+
+| Adidas Ultraboost Running Shoes |                  1 |
+| Adidas Samba                    |                  1 |
+| Addidas Superstar               | 0.6666666666666666 |
+| Adidos Gazelle                  | 0.5714285714285714 |
++---------------------------------+--------------------+
+```
+
+由于截断值 0.5 低于 `trgm_word_similar` 使用的 0.6，该查询还找到了拼写错误的 `Addidas` 和 `Adidos`，而 `LIKE '%adidas%'` 会漏掉它们。`trgm_similarity` 将整个名称与搜索词进行比较，因此长名称的得分较低：`trgm_similarity('Adidas Ultraboost Running Shoes', 'adidas')` 返回 0.21875，低于 `trgm_similar` 的阈值 0.3。
 
 ## 单词相似度 {#word-similarity}
 
@@ -119,25 +139,13 @@ SELECT vsql_trgm.trgm_show('cat');
 
 ## 函数参考 {#function-reference}
 
-| 函数 | 返回值 | 说明 |
-|---|---|---|
-| `trgm_similarity(a, b)` | REAL | 0–1 相似度分数 |
-| `trgm_distance(a, b)` | REAL | 1 − similarity |
-| `trgm_similar(a, b)` | INT | 相似度 ≥ 0.3 时为 1 |
-| `trgm_similar_threshold(a, b, t)` | INT | 相似度 ≥ t 时为 1 |
-| `trgm_word_similarity(a, b)` | REAL | 最佳子串匹配分数 |
-| `trgm_word_distance(a, b)` | REAL | 1 − word_similarity |
-| `trgm_word_similar(a, b)` | INT | word_similarity ≥ 0.6 时为 1 |
-| `trgm_strict_word_similarity(a, b)` | REAL | 与单词边界对齐的分数 |
-| `trgm_strict_word_distance(a, b)` | REAL | 1 − strict_word_similarity |
-| `trgm_strict_word_similar(a, b)` | INT | strict_word_similarity ≥ 0.5 时为 1 |
-| `trgm_show(text)` | TEXT | 三元组的 JSON 数组 |
+[vsql_trgm 页面](/zh/extensions/vsql-trgm)列出了每个函数及其参数、返回类型和阈值。
 
 ## 已知限制 {#known-limitations}
 
-**没有索引加速。** 扩展 SDK 中提供了自定义索引类型的预览功能，但在每个服务器构建版本上，用于附加索引的 DDL 都会被拒绝（`ERROR 3219: Extended Index feature not yet implemented`），因此 `WHERE trgm_similarity(col, 'term') > 0.3` 需要全表扫描。对于大表，请先用 `LIKE` 或全文搜索预过滤以缩小候选集，然后再用 `trgm_similarity` 重新评分。
+**没有索引加速。** `vsql_trgm` 不提供索引类型，因此 `WHERE trgm_similarity(col, 'term') > 0.3` 需要全表扫描。对于大表，请先用 `LIKE` 或全文搜索预过滤以缩小候选集，然后再用 `trgm_similarity` 重新评分。
 
-**没有会话级阈值。** PostgreSQL 的 `set_limit()` / `show_limit()` 无法在 VEF 中实现（VEF 函数是无状态的）。请使用 `trgm_similar_threshold(a, b, t)` 显式传入阈值。
+**没有会话级阈值。** PostgreSQL 的 `set_limit()` / `show_limit()` 没有对应的函数，因为 `vsql_trgm` 不保存会话状态。请使用 `trgm_similar_threshold(a, b, t)` 显式传入阈值。
 
 **不返回数组。** `trgm_show` 返回的是 JSON 字符串，而不是原生数组类型。
 

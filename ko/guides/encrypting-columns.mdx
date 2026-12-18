@@ -1,7 +1,7 @@
 ---
-title: "MySQL에서 열 암호화하기"
+title: "AES_ENCRYPT를 사용한 MySQL 열 암호화: 기본값 ECB가 아니라 CBC를 사용하세요"
 sidebarTitle: "열 암호화하기"
-description: "MySQL에서 민감한 열 데이터를 암호화하는 방법 — MySQL의 AES_ENCRYPT가 안전하지 않은 기본 모드를 사용하는 이유와 VillageSQL의 encrypt()가 이를 자동으로 해결하는 방식입니다."
+description: "AES_ENCRYPT로 MySQL의 개별 열을 암호화하는 방법입니다. 기본 ECB 모드가 반복되는 값을 드러내는 이유, 무작위 IV를 직접 관리하는 AES-CBC 방식, IV를 자동으로 관리하는 VillageSQL의 encrypt(), 키 크기와 저장할 내용을 설명합니다."
 keywords: "mysql encrypt column, mysql AES_ENCRYPT secure, mysql column encryption, mysql encrypt PII, mysql aes cbc iv, mysql encrypt decrypt data"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL에는 `AES_ENCRYPT()`가 내장되어 있습니다. 문제는 기본 모드인 `aes-128-ecb`가 안전하지 않다는 것입니다. ECB 암호화는 결정적입니다: 같은 키로 같은 평문을 암호화하면 항상 같은 암호문이 나옵니다. 암호화된 열을 보는 공격자는 키를 전혀 모르고도 반복되는 값을 알아챌 수 있습니다. VillageSQL의 `encrypt()`는 무작위 IV와 함께 CBC 모드를 자동으로 사용하므로, 동일한 입력도 매번 다른 출력을 생성합니다.
+MySQL에서 열을 안전하게 암호화하려면 `block_encryption_mode`를 `aes-256-cbc`로 설정하고, 각 값을 `AES_ENCRYPT(value, key, iv)`와 `RANDOM_BYTES(16)`으로 만든 무작위 16바이트 IV로 암호화하고, 암호문과 IV를 `VARBINARY` 열에 저장하세요. 그 설정이 없으면 `AES_ENCRYPT(value, key)`는 기본 모드인 `aes-128-ecb`를 사용하는데, 이 모드는 실제 데이터에 안전하지 않습니다. ECB 암호화는 결정적입니다: 같은 키로 같은 평문을 암호화하면 항상 같은 암호문이 나옵니다. 암호화된 열을 보는 공격자는 키를 전혀 모르고도 반복되는 값을 알아챌 수 있습니다. VillageSQL의 `encrypt()`는 무작위 IV와 함께 CBC 모드를 자동으로 사용하므로, 동일한 입력도 매번 다른 출력을 생성합니다.
+
+## 열 암호화, 테이블스페이스 암호화, TLS {#column-encryption-tablespace-encryption-and-tls}
+
+MySQL은 세 곳에서 데이터를 암호화할 수 있습니다:
+
+| 종류 | 보호하는 것 |
+|:---|:---|
+| 열 암호화(이 페이지) | 선택한 열의 값. 테이블을 읽을 수 있지만 키를 가지고 있지 않은 사용자는 암호문만 봅니다. |
+| 테이블스페이스 암호화 | 디스크의 InnoDB 테이블 파일. 서버에 키링이 로드되어 있어야 합니다. |
+| TLS | 클라이언트와 서버 사이의 트래픽. |
+
+[MySQL 보안 강화](/ko/guides/security-hardening)에서 TLS 연결을 다룹니다.
 
 ## MySQL의 기본값: ECB 모드 {#the-mysql-default-ecb-mode}
 
@@ -77,17 +89,28 @@ IV 열도, 쿼리의 IV 매개변수도 없습니다. 같은 SSN을 가진 두 �
 
 ### 키 크기 {#key-sizes}
 
-| 암호 유형 | 키 길이 | 사용 시기 |
-|:---|:---|:---|
-| `'aes'` 또는 `'aes-128'` | 16바이트 | 민감도가 낮은 데이터, 성능에 민감한 워크로드 |
-| `'aes-192'` | 24바이트 | 중간 수준의 보안 |
-| `'aes-256'` | 32바이트 | PII, 금융 데이터, 규제 대상 전부 — 권장 기본값 |
-
-암호가 요구하는 것보다 짧은 키는 `ERROR 3200: VDF error in function 'encrypt': key too short for <cipher>: need N bytes, got M`을 발생시킵니다 — 0으로 채워지지 않습니다. 더 긴 키는 조용히 잘립니다. 정확히 16, 24, 또는 32바이트를 사용하세요.
+암호 유형이 키 길이를 정합니다: `'aes'`와 `'aes-128'`은 16바이트, `'aes-192'`는 24바이트, `'aes-256'`은 32바이트입니다. 더 짧은 키는 오류를 발생시키고 더 긴 키는 조용히 잘리므로, 정확히 그 길이를 사용하세요. 자세한 내용은 [AES 키 크기](/ko/guides/symmetric-encryption#aes-key-sizes)에 있습니다.
 
 ### 저장할 내용 {#what-to-store}
 
-`VARBINARY` 열은 암호문 앞에 붙은 IV(16바이트)를 담습니다. PKCS7 패딩은 평문 길이가 이미 16의 정확한 배수일 때 항상 AES 블록 하나(16바이트)를 통째로 추가합니다 — 패딩이 0바이트인 경우는 없습니다. 따라서 안전한 공식은 평문 길이 + 총 32바이트(IV 16바이트, 패딩 최대 16바이트)입니다. 여유를 두고 열 크기를 정하세요:
+`VARBINARY` 열은 암호문 앞에 붙은 IV(16바이트)를 담습니다. PKCS7 패딩은 평문 길이가 이미 16의 정확한 배수일 때 항상 AES 블록 하나(16바이트)를 통째로 추가하므로, 패딩이 0바이트인 경우는 없습니다. 그 결과 안전한 공식은 평문 길이 + 총 32바이트(IV 16바이트, 패딩 최대 16바이트)입니다. `LENGTH()`는 평문 15, 16, 17바이트에 대해 저장되는 크기를 보여 줍니다:
+
+```sql
+SET @key = 'my-32-byte-key-for-aes-256-here!';
+SELECT LENGTH(encrypt(REPEAT('x', 15), @key, 'aes-256')) AS len_15,
+       LENGTH(encrypt(REPEAT('x', 16), @key, 'aes-256')) AS len_16,
+       LENGTH(encrypt(REPEAT('x', 17), @key, 'aes-256')) AS len_17;
+```
+
+```
++--------+--------+--------+
+| len_15 | len_16 | len_17 |
++--------+--------+--------+
+|     32 |     48 |     48 |
++--------+--------+--------+
+```
+
+여유를 두고 열 크기를 정하세요:
 
 ```sql
 -- For strings up to ~200 chars: VARBINARY(255) is sufficient
@@ -114,7 +137,7 @@ SQL의 열 수준 암호화는 데이터베이스 접근 권한은 있지만 키
 
 #### 암호화된 열에서 검색할 수 있나요? {#can-i-search-on-encrypted-columns}
 
-직접적으로는 안 됩니다. 일치 항목을 찾기 위해 모든 행을 복호화하는 것은 전체 테이블 스캔입니다. 일반적인 패턴: 동등 조회를 위해 암호화된 열 옆에 값의 결정적 해시를 저장하거나(SSN 조회를 위한 `sha256(ssn)`), 애플리케이션 계층에서 복호화하여 암호화된 검색 인덱스를 구축합니다.
+직접적으로는 안 됩니다. 일치 항목을 찾기 위해 모든 행을 복호화하는 것은 전체 테이블 스캔입니다. 일반적인 패턴: 동등 조회를 위해 암호화된 열 옆에 값의 결정적 해시를 저장하거나(SSN 조회를 위한 `digest(ssn, 'sha256')`), 애플리케이션 계층에서 복호화하여 암호화된 검색 인덱스를 구축합니다.
 
 #### 키를 잃어버리면 어떻게 되나요? {#what-happens-if-i-lose-the-key}
 
@@ -122,7 +145,7 @@ SQL의 열 수준 암호화는 데이터베이스 접근 권한은 있지만 키
 
 #### DEFAULT 표현식으로 열을 암호화할 수 있나요? {#can-i-encrypt-a-column-with-a-default-expression}
 
-현재는 안 됩니다. 비결정적 함수(무작위 IV 때문에 `encrypt()`가 그렇습니다)는 DEFAULT 표현식에 사용할 수 없습니다. 각 INSERT에서 암호화된 값을 생성하세요.
+아니요. VillageSQL은 비결정적으로 등록된 확장 함수를 `DEFAULT` 표현식에서 거부하며, `encrypt()`는 무작위 IV 때문에 비결정적으로 등록되어 있습니다. 각 INSERT에서 암호화된 값을 생성하세요.
 
 ## 문제 해결 {#troubleshooting}
 

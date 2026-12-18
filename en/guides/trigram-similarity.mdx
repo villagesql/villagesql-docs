@@ -13,11 +13,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
   This guide requires VillageSQL 0.0.4 or later.
 </Note>
 
-MySQL's built-in string functions — `LIKE`, `SOUNDEX`, `LEVENSHTEIN` — cover basic matching, but none of them give you a continuous similarity score you can sort or threshold on. VillageSQL's `vsql_trgm` extension adds trigram-based similarity: a number between 0 and 1 that measures how alike two strings are, so you can rank results and filter by similarity in a single query.
+MySQL's built-in string functions — `LIKE` and `SOUNDEX` — cover basic matching, but none of them give you a continuous similarity score you can sort or threshold on. VillageSQL's `vsql_trgm` extension adds trigram-based similarity: a number between 0 and 1 that measures how alike two strings are, so you can rank results and filter by similarity in a single query.
 
 ## How trigrams work
 
-A trigram is a group of 3 consecutive characters. `vsql_trgm` lowercases the input, splits it on non-alphanumeric characters, pads each word with two leading spaces and one trailing space, then slides a 3-character window across each padded word. Similarity is how many trigrams the two inputs share, divided by the number of distinct trigrams across both — the size of their union, not the size of the larger set.
+A trigram is a group of 3 consecutive characters. `vsql_trgm` lowercases the input, splits it on every character that is not an ASCII letter or digit, pads each word with two leading spaces and one trailing space, then slides a 3-character window across each padded word. Similarity is how many trigrams the two inputs share, divided by the number of distinct trigrams across both — the size of their union, not the size of the larger set.
 
 ```
 "cat" → pad to "  cat " → ["  c", " ca", "cat", "at "]
@@ -25,7 +25,19 @@ A trigram is a group of 3 consecutive characters. `vsql_trgm` lowercases the inp
 shared: 2, union: 4 + 4 − 2 = 6 → similarity 0.333
 ```
 
-Two things to know about multi-word strings: they are **lowercased** before processing, so `"Cat"` and `"cat"` produce the same trigrams. They are also **split on non-alphanumeric characters**, so each word is padded and trigrammed independently — `"hello world"` produces trigrams from `"  hello "` and `"  world "` separately, not from a single padded string. There is no `"o w"` or `" wo"` trigram.
+Two things to know about multi-word strings: they are **lowercased** before processing, so `"Cat"` and `"cat"` produce the same trigrams. They are also **split on characters that are not ASCII letters or digits**, so each word is padded and trigrammed independently — `"hello world"` produces trigrams from `"  hello "` and `"  world "` separately, not from a single padded string. There is no `"o w"` trigram.
+
+<Info>
+**Changed in 0.0.9-dev.** `vsql_trgm` 0.0.6 builds trigrams from whole Unicode
+characters instead of bytes. Words are runs of Unicode letters, combining
+marks, and decimal digits, so non-ASCII text such as `数据库`, `José`, and
+`привет` produces trigrams correctly, and the simple one-to-one Unicode
+lowercasing applies — `'ПРИВЕТ'` matches `'привет'`, but `Σ` lowercases
+only to `σ`, never to the final form `ς`. This version needs VillageSQL
+0.0.8 or later: the server then converts each argument to `utf8mb4` first,
+and a VARBINARY value that is not valid UTF-8 fails the whole query with
+`ERROR 3854`.
+</Info>
 
 Similarity ranges from 0 (nothing in common) to 1 (identical).
 
@@ -73,19 +85,35 @@ SELECT vsql_trgm.trgm_distance('mysql', 'mysqk');  -- 0.5
 
 ## Finding near-matches in a table
 
-The most common use: find rows that resemble a search term.
+The most common task is to find rows that resemble a search term. A search term is usually one word and a product name is several, so score the term against the closest part of each name with `trgm_word_similarity`:
 
 ```sql
+CREATE TABLE products (name VARCHAR(100));
+INSERT INTO products VALUES
+    ('Adidas Ultraboost Running Shoes'), ('Adidas Samba'),
+    ('Addidas Superstar'), ('Adidos Gazelle'), ('Nike Air Max');
+
 SELECT
     name,
-    vsql_trgm.trgm_similarity(name, 'adidas') AS score
+    vsql_trgm.trgm_word_similarity('adidas', name) AS score
 FROM products
-WHERE vsql_trgm.trgm_similarity(name, 'adidas') > 0.3
+WHERE vsql_trgm.trgm_word_similarity('adidas', name) >= 0.5
 ORDER BY score DESC
 LIMIT 10;
 ```
 
-This handles typos, alternate spellings, and partial matches — cases where `LIKE '%adidas%'` would miss.
+```
++---------------------------------+--------------------+
+| name                            | score              |
++---------------------------------+--------------------+
+| Adidas Ultraboost Running Shoes |                  1 |
+| Adidas Samba                    |                  1 |
+| Addidas Superstar               | 0.6666666666666666 |
+| Adidos Gazelle                  | 0.5714285714285714 |
++---------------------------------+--------------------+
+```
+
+With a cutoff of 0.5, below the 0.6 that `trgm_word_similar` uses, the query also finds the misspellings `Addidas` and `Adidos`, which `LIKE '%adidas%'` misses. `trgm_similarity` compares the whole name with the term, so a long name scores low: `trgm_similarity('Adidas Ultraboost Running Shoes', 'adidas')` returns 0.21875, below the 0.3 threshold of `trgm_similar`.
 
 ## Word similarity
 
@@ -119,25 +147,13 @@ This is useful for debugging why two strings score the way they do.
 
 ## Function reference
 
-| Function | Returns | Notes |
-|---|---|---|
-| `trgm_similarity(a, b)` | REAL | 0–1 similarity score |
-| `trgm_distance(a, b)` | REAL | 1 − similarity |
-| `trgm_similar(a, b)` | INT | 1 if similarity ≥ 0.3 |
-| `trgm_similar_threshold(a, b, t)` | INT | 1 if similarity ≥ t |
-| `trgm_word_similarity(a, b)` | REAL | best substring match score |
-| `trgm_word_distance(a, b)` | REAL | 1 − word_similarity |
-| `trgm_word_similar(a, b)` | INT | 1 if word_similarity ≥ 0.6 |
-| `trgm_strict_word_similarity(a, b)` | REAL | word-boundary-aligned score |
-| `trgm_strict_word_distance(a, b)` | REAL | 1 − strict_word_similarity |
-| `trgm_strict_word_similar(a, b)` | INT | 1 if strict_word_similarity ≥ 0.5 |
-| `trgm_show(text)` | TEXT | JSON array of trigrams |
+The [vsql_trgm page](/en/extensions/vsql-trgm) lists every function with its arguments, return type, and threshold.
 
 ## Known limitations
 
-**No index acceleration.** A preview capability for custom index types ships in the extension SDK, but the DDL that would attach one is refused on every build (`ERROR 3219: Extended Index feature not yet implemented`), so `WHERE trgm_similarity(col, 'term') > 0.3` requires a full table scan. For large tables, pre-filter with `LIKE` or full-text search to reduce the candidate set, then re-score with `trgm_similarity`.
+**No index acceleration.** `vsql_trgm` does not provide an index type, so `WHERE trgm_similarity(col, 'term') > 0.3` requires a full table scan. For large tables, pre-filter with `LIKE` or full-text search to reduce the candidate set, then re-score with `trgm_similarity`.
 
-**No session-level threshold.** PostgreSQL's `set_limit()` / `show_limit()` cannot be implemented in VEF (VEF functions are stateless). Use `trgm_similar_threshold(a, b, t)` to pass the threshold explicitly.
+**No session-level threshold.** PostgreSQL's `set_limit()` / `show_limit()` have no counterpart because `vsql_trgm` keeps no session state. Use `trgm_similar_threshold(a, b, t)` to pass the threshold explicitly.
 
 **No array return.** `trgm_show` returns a JSON string rather than a native array type.
 

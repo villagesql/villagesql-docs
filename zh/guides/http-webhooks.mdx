@@ -1,13 +1,15 @@
 ---
-title: "从触发器发送 Webhook"
+title: "MySQL Webhook 集成：从触发器发送 Webhook"
 sidebarTitle: "HTTP Webhook"
-description: "如何使用 VillageSQL 的 vsql_http 扩展从 MySQL 触发器发送 HTTP webhook——在 INSERT、UPDATE 或 DELETE 时自动把行变更推送到外部服务。"
+description: "在 AFTER INSERT、AFTER UPDATE 或 AFTER DELETE 触发器中调用 VillageSQL vsql_http 扩展的 http_post()，在行变化时从 MySQL 发送 webhook。本指南介绍如何编写基本触发器、控制超时和添加认证，并说明触发器同步阻塞写入、失败默认静默且不重试。"
 keywords: "mysql webhook trigger, mysql http trigger, mysql after insert webhook, mysql push notification, vsql_http trigger"
 ---
 
 import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
+
+要在行发生变化时从 MySQL 发送 webhook，请安装 VillageSQL 的 `vsql_http` 扩展，并在 `AFTER INSERT`、`AFTER UPDATE` 或 `AFTER DELETE` 触发器中调用 `vsql_http.http_post()`。本页介绍发送方向：由 MySQL 调用外部端点。如果您要反过来通过 HTTP 把行写入 MySQL，请参阅[把 MySQL 表作为 REST API 暴露](/zh/guides/rest-api-from-tables)。
 
 让外部系统与您的数据库保持同步通常意味着轮询——外部服务定期查询您的 API 以获取变更，或者您的应用程序代码在每次写入后发布事件。借助 VillageSQL 的 `vsql_http` 扩展，触发器可以直接发送 HTTP 请求，因此外部系统在行发生变化的那一刻就能收到通知，不需要应用层的事件发布。
 
@@ -43,7 +45,7 @@ END$$
 DELIMITER ;
 ```
 
-结果被赋给 `@ignored`——触发器不使用响应，但这个赋值抑制了“结果未使用”的警告。NULL 表示连接失败；无论哪种情况触发器都会完成，INSERT 照常执行。
+结果被赋给 `@ignored`，因为触发器不能返回结果集：单独的 `SELECT` 会引发 `ERROR 1415 (0A000): Not allowed to return a result set from a trigger`。NULL 表示连接失败；无论哪种情况触发器都会完成，INSERT 照常执行。
 
 ## 控制超时 {#controlling-timeouts}
 
@@ -136,7 +138,7 @@ DELIMITER ;
 
 **触发器是同步的**。HTTP 调用会阻塞，直到完成或超时。一个缓慢或宕机的 webhook 端点会阻塞对该表的每一次写入。始终设置较短的超时（2–5 秒），并把端点设计为立即响应（把工作放入队列，不要在请求中同步处理）。
 
-**失败默认是静默的**。如果 HTTP 调用返回 NULL（连接失败），触发器不会引发错误，写入会成功——一条警告携带着 curl 的错误消息，但触发器中没有任何东西检查它。非 2xx 响应同样静默返回——`http_post()` 无论状态码如何都返回 JSON，触发器不会检查它。如果可靠投递很重要，请改用事务性发件箱模式：在同一事务中把事件写入 `outbox` 表，然后用一个单独的进程投递它们。
+**失败默认是静默的**。如果 HTTP 调用返回 NULL（连接失败），触发器不会引发错误，写入会成功。携带 curl 错误消息的警告不会从触发器传递给客户端，触发器中也没有任何东西检查它。非 2xx 响应同样静默返回——`http_post()` 无论状态码如何都返回 JSON，触发器不会检查它。如果可靠投递很重要，请改用事务性发件箱模式：在同一事务中把事件写入 `outbox` 表，然后用一个单独的进程投递它们。
 
 **触发器对每一行各触发一次**。`FOR EACH ROW` 意味着一个批量的 `UPDATE orders SET status = 'shipped'` 命中 1000 行就会发送 1000 次 webhook 调用。这可能压垮端点并耗尽连接限制。对于批量操作，请抑制触发器或使用发件箱模式。
 
@@ -148,7 +150,7 @@ DELIMITER ;
 |:---|:---|
 | 写入变慢 | webhook 端点很慢——在 `http_request()` 选项中设置较短的超时 |
 | 创建时触发器主体报错 | 检查在 `CREATE TRIGGER` 之前是否设置了 `DELIMITER $$` |
-| 没有收到 webhook | 返回 NULL 表示连接失败——用 `SHOW WARNINGS` 查看 curl 的错误消息，并验证从服务器主机的网络访问 |
+| 没有收到 webhook | 返回 NULL 表示请求失败——在 `SELECT` 中运行同样的调用，用 `SHOW WARNINGS` 查看 curl 的错误消息，并验证从服务器主机的网络访问 |
 | 批量 UPDATE 时 webhook 调用过多 | 用 `IF NEW.col != OLD.col` 守卫，或在批处理操作时抑制触发器 |
 
 ## 后续步骤 {#next-steps}

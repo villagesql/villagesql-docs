@@ -29,6 +29,16 @@ The SDK catches an exception that leaves a VDF body, an aggregate's functions, o
 - An exception in compare or hash while the server compares, sorts, or groups stored values does not fail the statement. The server writes the exception to its error log and continues. After a compare exception the server treats the two values as equal, so `WHERE` and `ORDER BY` can return wrong results.
 - An exception in an aggregate's `clear` does not fail the statement and is not logged. Any state that `clear` did not reset carries over, so that group's result can be wrong.
 
+<Info>
+**Changed in 0.0.9-dev.** An exception in compare or hash now fails the
+statement when a SELECT compares, sorts, or groups stored values:
+`compare VDF '<name>' returned error: VDF threw an exception (<what>)`, or the
+`hash` equivalent. The old behavior described above — log and continue —
+still applies when there is no client to report to, such as a background
+thread; that fallback logs at most once a minute, plus a count of the
+suppressed failures.
+</Info>
+
 The SDK does not catch an exception that leaves a `bind`, prerun, or postrun
 hook that you register. Such an exception unwinds across the C ABI boundary with
 no handler anywhere above it, and the server process terminates. Ordinary SQL
@@ -82,7 +92,17 @@ results also provide `set(value)`. Buffer results provide `buffer()` and
 `set(std::string_view)`, which copies as much of the view as fits in
 `buffer()`, then reports the view's full size to `set_length()` so the server
 can grow the buffer and retry if it did not fit. A `StringResult` value is
-labelled `utf8mb4_bin`. For parameterized custom types,
+labelled `utf8mb4_bin`, with the same collation precedence as a string
+literal. A column's collation normally takes precedence, unless the caller
+applies an explicit `COLLATE` to the VDF result.
+Under `utf8mb4_bin` itself, comparison is case- and accent-sensitive, and
+trailing spaces are ignored for equality, `GROUP BY`, and `DISTINCT`, but not
+for `LIKE`. A caller can apply `COLLATE` to the VDF call itself to pick
+different comparison rules; applying `COLLATE` to an argument does not
+change the result's own collation. The server does not automatically convert
+the returned UTF-8 text back to an argument's original charset — conversion
+still happens on assignment to a column, and when sending the result to the
+client through `character_set_results`. For parameterized custom types,
 `CustomResultWith<P>` adds a `params()` accessor.
 
 `BinaryResult` returns raw bytes labelled with the binary charset, so the value can be stored in a `VARBINARY` or `BLOB` column. Its `set(vsql::Span<const unsigned char>)` works like `StringResult::set()`.
@@ -410,6 +430,14 @@ For cases like this, register a **bind-and-check-types hook** with
 ```cpp
 void my_hook(vsql::BindArgs args, vsql::BindResult out);
 ```
+
+<Info>
+**Changed in 0.0.9-dev.** An aggregate VDF can declare the same hook with
+`.bind_and_check_types<&Hook>()` on `make_aggregate_func<State, &result_fn>()`.
+It runs at resolution time, before any row is read, and works out an
+aggregate's return type parameters when the built-in rules cannot — for
+example an aggregate over `INT` that returns a parameterized custom type.
+</Info>
 
 A varargs VDF can declare `.bind_and_check_types<&Hook>()` too. A variadic call has no signature, so the hook is the only thing that can say what a bare string literal among the arguments should be: `BindResult::set_arg_type(i, type_name)` names argument `i` as one of this extension's own custom types, and naming a type registered by a different extension aborts the statement. Naming a type only sets a type on an argument the server could not type on its own, which today means a string constant. For a column or a nested VDF's result, the name is only checked against the type the argument already carries, and a disagreement aborts the statement. `set_arg(i, type_name, p)` sets a constant argument's type and its parameters together; parameters given for an argument whose type the hook did not name abort the statement. A varargs function's hook runs before the type-checking pass described below, and supplies the type each argument is checked against.
 
@@ -772,14 +800,10 @@ correctly after `INSTALL EXTENSION`.
 ```sql
 SELECT EXTENSION_NAME, NEGOTIATED_PROTOCOL, REGISTRATION_JSON
 FROM INFORMATION_SCHEMA.EXTENSION_REGISTRATION
-WHERE EXTENSION_NAME = 'my_ext';
+WHERE EXTENSION_NAME = 'my_extension';
 ```
 
-| Column | Type | Description |
-|--------|------|-------------|
-| `EXTENSION_NAME` | `VARCHAR(64)` | Name of the installed extension. |
-| `NEGOTIATED_PROTOCOL` | `BIGINT UNSIGNED` | VEF protocol version negotiated between the extension and the server. |
-| `REGISTRATION_JSON` | `VARCHAR(65535)` | JSON serialization of the `vef_registration_t` struct, including `funcs` and `types` arrays and an `sdk_version` key reporting the SDK version the extension was built against. |
+The [System Reference](/en/8.4/stable/reference#information_schema-extension_registration) describes each column.
 
 ## See Also
 

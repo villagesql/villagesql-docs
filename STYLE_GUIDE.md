@@ -157,6 +157,17 @@ Use these terms exactly. Getting them wrong is a factual error, not a style nit.
 *MySQL*, *InnoDB*. Type names as the server spells them: `TVECTOR(3)`,
 `VECTOR(1536)`. SQL keywords uppercase.
 
+**Product names:** *VillageSQL* is the company, and it is also the name of the
+cloud service. *VillageSQL Server* is the open source server: the software that
+you install, run, build, upgrade, and connect to, its releases, and its builds,
+written "VillageSQL Server for MySQL 8.4", "VillageSQL Server for MySQL 9.7", and
+"VillageSQL Server for Percona Server 8.4" (never "on MySQL 9.7"). Describe it as
+"VillageSQL Server is a drop-in replacement for MySQL with extensions". These names
+keep plain *VillageSQL*: the VillageSQL team, VillageSQL extensions, the
+VillageSQL Extension Framework, the VillageSQL C++ and Rust SDKs, the installer,
+and the `villagesql` command. Translated pages write "VillageSQL Server" in Latin
+script.
+
 **Framings to get right** (these have been corrected before, so don't reintroduce
 the wrong version):
 
@@ -205,11 +216,13 @@ description: "One sentence, ~140–160 characters, stating what the page is for.
 ---
 ```
 
-**Guides** (`guides/`) may also set:
+**Guides** (`guides/`) and **server pages** (`en/8.4/`, `en/9.7/`, and their
+translations) may also set `sidebarTitle`, shown in the nav when the full
+title is long. Guides may also set `keywords`:
 
 ```yaml
-sidebarTitle: "Short title"   # shown in the nav when the full title is long
-keywords: "comma, separated, search terms"
+sidebarTitle: "Short title"
+keywords: "comma, separated, search terms"   # guides only
 ```
 
 **Extension, SDK, and server pages** (under `en/extensions/`, `en/sdk/`, `en/8.4/`, and `en/9.7/`) **must** declare an audience:

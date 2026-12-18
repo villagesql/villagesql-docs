@@ -30,8 +30,9 @@ What a cut does:
      the Past releases menu.
   2. Promote. Each codebase's dev server pages replace its stable server pages,
      and a new dev is copied from the new stable.
-  3. Notes. On the shared pages and in the snippets, every <new>-dev note
-     becomes normal page text.
+  3. Notes. On the shared pages, the guides, the tutorial, the quickstart, the
+     community pages and in the snippets, every <new>-dev note becomes normal
+     page text.
      The script lists each one, so that a person can check the sentences around
      it.
   4. Labels and redirects. The dev menu groups, dev-releases.mdx, and
@@ -210,6 +211,25 @@ def live_snippets(repo):
             if not re.fullmatch(r"\d+\.\d+\.\d+", p.relative_to(root).parts[0])]
 
 
+def guide_pages(repo):
+    """The guides, tutorial, quickstart and community pages in every language.
+    They have no version slots, so a <new>-dev note on them is converted like
+    one on a shared page."""
+    pages = []
+    for prefix in PREFIXES:
+        for section in ("guides", "tutorial", "community"):
+            pages += sorted((repo / (prefix + section)).rglob("*.mdx"))
+        if (repo / (prefix + "quickstart.mdx")).exists():
+            pages.append(repo / (prefix + "quickstart.mdx"))
+    return pages
+
+
+def dev_outside_notes(text, version):
+    """True when <version>-dev appears outside a note. A build name such as
+    8.4.11-villagesql-0.0.9-dev-543f42e0601 is not a dev label."""
+    return re.search(r"(?<!villagesql-)" + re.escape(version) + "-dev", strip_notes(text, version)) is not None
+
+
 def unwrap_notes(text, version):
     """Turn each <version>-dev note into a plain paragraph. Drops the bold label."""
     def plain(m):
@@ -264,10 +284,10 @@ def main():
     for address in shared:
         for prefix in PREFIXES:
             f = repo / (prefix + address + ".mdx")
-            if f.exists() and f"{new}-dev" in strip_notes(f.read_text(), new):
+            if f.exists() and dev_outside_notes(f.read_text(), new):
                 problems.append(f"{prefix}{address}.mdx: '{new}-dev' appears outside an <Info> note")
-    for f in live_snippets(repo):
-        if f"{new}-dev" in strip_notes(f.read_text(), new):
+    for f in live_snippets(repo) + guide_pages(repo):
+        if dev_outside_notes(f.read_text(), new):
             problems.append(f"{f.relative_to(repo)}: '{new}-dev' appears outside an <Info> note")
     if (repo / "snippets" / old).exists():
         problems.append(f"snippets/{old} already exists")
@@ -458,15 +478,23 @@ def main():
                     report.append(f"added {target} to the {LABEL[c]} menu, group {homes[0]['group']}")
 
     # ------------------------------------------------------------ notes --
-    # The shared pages, and the snippets that hold most of their text.
+    # The shared pages, the snippets that hold most of their text, and the
+    # unversioned guide pages. A sentence inside a note can name the release
+    # itself ("On VillageSQL 0.0.9-dev, ..."); each one left after the label
+    # is dropped is listed, because it now reads as stable text.
     files = [repo / (prefix + address + ".mdx") for address in shared for prefix in PREFIXES]
-    for f in [f for f in files if f.exists()] + live_snippets(repo):
+    for f in [f for f in files if f.exists()] + live_snippets(repo) + guide_pages(repo):
         t = f.read_text()
         for m, body in note_blocks(t, new):
             line = t.count("\n", 0, m.start()) + 2
             report.append(f"note to check: {f.relative_to(repo)}:{line}")
+        after = unwrap_notes(t, new)
+        if after != t:
+            for i, text_line in enumerate(after.split("\n"), 1):
+                if dev_outside_notes(text_line, new):
+                    report.append(f"note text still says {new}-dev: {f.relative_to(repo)}:{i}")
         if not dry:
-            f.write_text(unwrap_notes(t, new))
+            f.write_text(after)
 
     # ------------------------------------------------ labels and redirects --
     raw_after = json.dumps(docs, indent=2, ensure_ascii=False) + "\n"

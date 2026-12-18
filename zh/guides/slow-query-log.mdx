@@ -1,7 +1,7 @@
 ---
-title: "MySQL 慢查询日志"
+title: "MySQL 慢查询日志：启用、阅读与分析"
 sidebarTitle: "使用慢查询日志"
-description: "如何启用和使用 MySQL 的慢查询日志来找出需要优化的查询，包括日志格式、关键字段和 mysqldumpslow。"
+description: "启用并分析 MySQL 慢查询日志：先检查日志是否开启，用 SET GLOBAL 在运行时打开或写入 my.cnf 永久生效，读懂 Query_time 和 Rows_examined 等字段，记录不使用索引的查询，用 mysqldumpslow 汇总最糟糕的查询，轮转日志，再把慢查询交给 EXPLAIN。"
 keywords: "mysql slow query log, mysql long_query_time, mysql enable slow query log, mysqldumpslow, mysql find slow queries, mysql query optimization"
 ---
 
@@ -9,7 +9,32 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-慢查询日志是 MySQL 内置的工具，用于找出需要关注的查询。它捕获任何耗时超过可配置阈值的查询，并把它写入日志文件。如果您不知道该优化哪些查询，就从这里开始。
+MySQL 慢查询日志记录运行时间超过 `long_query_time` 秒的查询，并把它写入日志文件。该日志默认关闭，`SET GLOBAL slow_query_log = 'ON';` 无需重启即可打开它。如果您不知道该优化哪些查询，就从这里开始。
+
+## 检查日志是否已开启 {#checking-whether-the-log-is-on}
+
+```sql
+SHOW VARIABLES LIKE 'slow_query%';
+SHOW VARIABLES LIKE 'long_query_time';
+```
+
+在新服务器上，日志是关闭的，阈值是 10 秒：
+
+```
++---------------------+--------------------------------------+
+| Variable_name       | Value                                |
++---------------------+--------------------------------------+
+| slow_query_log      | OFF                                  |
+| slow_query_log_file | /var/lib/mysql/b533832ea4ac-slow.log |
++---------------------+--------------------------------------+
++-----------------+-----------+
+| Variable_name   | Value     |
++-----------------+-----------+
+| long_query_time | 10.000000 |
++-----------------+-----------+
+```
+
+默认情况下，服务器用它的主机名（这里是 `b533832ea4ac`）为该文件命名，并把它放在数据目录中。
 
 ## 启用慢查询日志 {#enabling-the-slow-query-log}
 
@@ -26,7 +51,7 @@ SET GLOBAL long_query_time = 1;
 SHOW VARIABLES LIKE 'slow_query_log_file';
 ```
 
-这些设置立即生效，但在服务器重启后会重置。要使它们永久生效，请把它们添加到您的 `my.cnf` 或 `my.ini` 中：
+这些设置对新连接立即生效，并在服务器重启后重置。要使它们永久生效，请把它们添加到您的 `my.cnf` 或 `my.ini` 中：
 
 ```ini
 [mysqld]
@@ -52,7 +77,7 @@ SELECT * FROM orders WHERE status = 'pending' ORDER BY created_at LIMIT 10;
 | 字段 | 它告诉您什么 |
 |:------|:-----------------|
 | `Query_time` | 总执行时间（秒） |
-| `Lock_time` | 等待锁所花的时间（与执行分开） |
+| `Lock_time` | 等待行锁所花的时间（已计入 `Query_time`） |
 | `Rows_sent` | 返回给客户端的行数 |
 | `Rows_examined` | MySQL 为生成结果而读取的行数 |
 
@@ -73,9 +98,24 @@ SET GLOBAL log_queries_not_using_indexes = 'ON';
 SET GLOBAL log_throttle_queries_not_using_indexes = 10;
 ```
 
+## 跳过小查询与记录管理语句 {#skipping-small-queries-and-logging-admin-statements}
+
+还有两项设置会改变哪些语句进入日志。`min_examined_row_limit` 会跳过检查行数少于该限制的慢查询，所以一条没有读取很多行却很慢的查询不会被记录：
+
+```sql
+-- Log only slow queries that examined at least 1,000 rows
+SET GLOBAL min_examined_row_limit = 1000;
+```
+
+`log_slow_admin_statements` 默认关闭，所以日志不包含 `OPTIMIZE TABLE` 之类的慢速管理语句。打开它即可把它们包含进来：
+
+```sql
+SET GLOBAL log_slow_admin_statements = 'ON';
+```
+
 ## 用 mysqldumpslow 分析日志 {#analyzing-the-log-with-mysqldumpslow}
 
-在繁忙的服务器上，慢查询日志增长很快。`mysqldumpslow` 把相似的查询聚合起来，并按总时间排序，让您很容易找到最先要修复的查询：
+在繁忙的服务器上，慢查询日志增长很快。`mysqldumpslow` 把相似的查询聚合起来，并按您选择的排序键（例如总时间）排序，让您很容易找到最先要修复的查询：
 
 ```bash
 # Top 10 queries by total execution time
@@ -84,18 +124,27 @@ mysqldumpslow -s t -t 10 /var/log/mysql/slow.log
 # Top 10 by average execution time
 mysqldumpslow -s at -t 10 /var/log/mysql/slow.log
 
-# Top 10 queries that examined the most rows
+# Top 10 queries that sent the most rows
 mysqldumpslow -s r -t 10 /var/log/mysql/slow.log
 ```
 
 输出按查询的结构分组，用 `N` 和 `S` 替换字面值：
 
 ```
-Count: 523  Time=4.52s (2364s)  Lock=0.00s (0s)  Rows=1.0 (523), app_user@localhost
+Count: 523  Time=4.52s (2364s)  Lock=0.00s (0s)  Rows=1.0 (523), app_user[app_user]@localhost
   SELECT * FROM orders WHERE status = 'S' ORDER BY created_at LIMIT N
 ```
 
 这条查询运行了 523 次，平均 4.52 秒，总计占用 2,364 秒的服务器时间。这就是起点。
+
+## 轮转日志 {#rotating-the-log}
+
+慢查询日志会一直增长，直到您轮转它。先重命名文件，再运行 `FLUSH SLOW LOGS`。在刷新之前，服务器会继续写入重命名后的文件；刷新会以 `slow_query_log_file` 中的名称打开一个新文件：
+
+```bash
+mv /var/log/mysql/slow.log /var/log/mysql/slow.log.1
+mysql -u root -p -e "FLUSH SLOW LOGS;"
+```
 
 ## 把慢查询交给 EXPLAIN {#turning-slow-queries-into-explain}
 

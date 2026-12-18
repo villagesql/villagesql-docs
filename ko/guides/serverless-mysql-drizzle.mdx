@@ -1,7 +1,7 @@
 ---
 title: "Drizzle로 서버리스 런타임에서 MySQL 사용하기"
 sidebarTitle: "Drizzle로 서버리스"
-description: "서버리스 런타임에서 연결 풀링이 장수명 Node 서버와 다르게 동작하는 이유, 그리고 함수 호출마다 새 연결을 여는 방식이 동시 부하에서 MySQL의 연결 한도를 소진시키는 과정입니다."
+description: "Drizzle ORM을 서버리스 런타임에서 MySQL과 함께 쓸 때, 요청마다 연결을 여는 핸들러가 동시 부하에서 MySQL 연결 한도를 소진시키는 과정을 시연합니다. 핸들러 밖에서 풀을 한 번만 만드는 해결책과, 이 가이드가 테스트한 것과 테스트하지 않은 것을 설명합니다."
 keywords: "mysql serverless, drizzle orm serverless, mysql connection pooling serverless, hono mysql, mysql2 serverless, mysql too many connections, serverless cold start database, max_user_connections mysql, mysql lambda connections"
 ---
 
@@ -52,13 +52,17 @@ npm view drizzle-orm dist-tags
 npm view drizzle-kit dist-tags
 ```
 
-이 글을 쓰는 시점에 `drizzle-orm`의 `latest`는 `0.45.2`로, `drizzle-kit`의 `latest`는 `0.31.10`으로 해석되며, 둘 다 릴리스 후보가 아닌 안정 릴리스입니다.
+두 패키지 모두 `latest`는 현재 릴리스 후보가 아닌 안정 릴리스로 해석됩니다.
 
 `.env`에 연결 문자열을 설정하세요:
 
 ```bash
-DATABASE_URL="mysql://serverless_app:your_password@127.0.0.1:3306/serverless_guide"
+DATABASE_URL="mysql://serverless_app:your_password@127.0.0.1:3306/serverless_guide?allowPublicKeyRetrieval=true"
 ```
+
+앱과 `drizzle-kit` 모두 `allowPublicKeyRetrieval=true` 매개변수를 읽습니다. 이것이 없으면 `mysql2` 3.26 이상은 서버에 그 사용자의 캐시된 로그인이 없을 때마다 로그인을 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`로 거부합니다. 사용자를 만든 뒤, `FLUSH PRIVILEGES` 뒤, 그리고 서버를 다시 시작할 때마다 그렇습니다. 드라이버 오류는 이 매개변수이 받아들이는 위험을 알려 줍니다. TLS 없는 연결에서는 네트워크 경로에 있는 누군가가 서버의 RSA 키를 자신의 키로 바꿔치기할 수 있습니다. `127.0.0.1`로의 연결은 네트워크를 거치지 않습니다. 다른 컴퓨터에 있는 서버에는 대신 드라이버의 `ssl` 옵션으로 TLS 연결을 하세요.
+
+3.26보다 오래된 `mysql2` 버전은 이 설정 없이도 로그인합니다. 이 버전들은 이 설정을 인식하지 못하므로 새 연결마다 `Ignoring invalid configuration option passed to Connection: allowPublicKeyRetrieval`을 출력한 뒤 평소처럼 로그인합니다.
 
 ## 스키마 정의와 마이그레이션 실행 {#define-the-schema-and-run-the-migration}
 
@@ -199,10 +203,7 @@ npx autocannon -c 30 -d 5 http://localhost:3000/posts
 폭주 중에 `SELECT COUNT(*) FROM information_schema.processlist WHERE user = 'serverless_app'`으로 150ms마다 `serverless_app`의 활성 연결 수를 샘플링하자, 수치가 15개 연결 상한까지 올라가고 그것을 넘어서는 것이 보였습니다(가장 높은 샘플들에서 15, 15, 16, 17, 17, 17, 17, 25). 그 `3614`건의 2xx가 아닌 응답이 바로 그 상한에 부딪힌 것입니다. 위의 핸들러는 오류를 잡아 각 `503`의 본문에 담아 반환하므로, 실패한 응답이 담고 있던 내용은 이것입니다:
 
 ```
-Error: User 'serverless_app' has exceeded the 'max_user_connections' resource (current value: 15)
-    code: 'ER_USER_LIMIT_REACHED',
-    errno: 1226,
-    sqlState: '42000',
+{"error":"User 'serverless_app' has exceeded the 'max_user_connections' resource (current value: 15)"}
 ```
 
 이 중 어느 것도 `MAX_USER_CONNECTIONS`에만 해당하는 것이 아닙니다. 사용자별 제한이 전혀 없는 서버라면 대신 `max_connections`에 대해 같은 상승 수치를 보여 줄 것이고, 서버 전체 상한에 도달하면 다른 이름의 같은 오류(`ERROR 1040 (08004): Too many connections`)를 보여 줄 것입니다. 사용자별 상한은 같은 서버에서 실행 중인 다른 어떤 것도 방해하지 않고 이것을 재현할 수 있게 해 주는 수단입니다.

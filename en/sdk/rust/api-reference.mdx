@@ -34,6 +34,15 @@ A `String` argument's bytes are checked for valid UTF-8 before your function see
 
 Always match on `Null` explicitly. Calling `.unwrap()` or pattern-matching only the value variants is a bug — SQL NULL is a normal input, not an error.
 
+<Info>
+**Changed in 0.0.9-dev.** `main` adds an `InValue::Binary(&'a [u8])` variant: a
+`BINARY` argument's raw bytes, exactly as the caller supplied them, never
+converted from any character set. It needs VEF Protocol 5 or later (the
+stable protocol since VillageSQL 0.0.8). Not yet in the published
+`villagesql` crate (0.0.7); see `VdfReturn` below for the matching return
+variant.
+</Info>
+
 ## VdfReturn
 
 `VdfReturn` is what your function returns to the server. Construct it with one of the associated functions:
@@ -48,11 +57,21 @@ Always match on `Null` explicitly. Calling `.unwrap()` or pattern-matching only 
 | `VdfReturn::warning(msg)` | Returns NULL for this row, adds a SQL warning, execution continues |
 | `VdfReturn::error(msg)` | Aborts the statement with a fatal error |
 
+<Info>
+**Changed in 0.0.9-dev.** `main` gives `VdfReturn::binary(bytes)` a second
+meaning: a raw, unconverted `BINARY` result (see `InValue::Binary` above),
+alongside its existing use for a custom-type result. `VdfReturn::custom(v)`
+is a new constructor with the signature `binary()` had before, naming the
+custom-type case on its own. Existing code that calls `VdfReturn::binary()`
+for a custom type keeps working unchanged; prefer `custom()` there in new
+code. Not yet in the published `villagesql` crate (0.0.7).
+</Info>
+
 A function that returns `VdfReturn::real(v)` keeps the fraction of its result when its arguments are `INT` or it takes no arguments.
 
 **Warning vs error:**
 
-Use `warning` for user-input validation failures where continuing with the rest of the result set makes sense. A warning does not fail the statement, including `INSERT` and `UPDATE` in strict mode. Use `error` for conditions where proceeding is unsafe — corrupt stored data, internal invariant violations. A fatal error aborts the entire statement.
+Use `warning` for user-input validation failures where continuing with the rest of the result set makes sense. A warning does not fail the statement by itself, including `INSERT` and `UPDATE` in strict mode, but its NULL still fails a write to a `NOT NULL` column under strict mode with `ERROR 1048 (23000): Column '<col>' cannot be null`. Use `error` for conditions where proceeding is unsafe — corrupt stored data, internal invariant violations. A fatal error aborts the entire statement.
 
 ```rust
 fn validate_impl(args: &[InValue]) -> VdfReturn {
@@ -77,6 +96,33 @@ The SDK catches a panic in a function that does not declare per-call state, and 
 
 A panic in a function that declares per-call state, in an aggregate's `clear`, `accumulate`, or result function, or in a `prerun` or `postrun` hook that you register, reaches the SDK's `extern "C"` entry point and aborts the server process.
 
+<Info>
+**Changed in 0.0.9-dev.** None of the paths in the paragraph above abort the
+server. The SDK also catches a panic in a function that declares per-call
+state, in a `prerun` hook, and in an aggregate's `accumulate` or result
+function:
+
+- A call to a function with per-call state fails with `VDF error in
+  function '<name>': panic!() in dispatch_vdf_with_state`.
+- A panic in a `prerun` function fails the statement before the first row
+  runs, with `Can't initialize function '<name>'; panic!() in
+  dispatch_prerun`.
+- A panic in an aggregate's `accumulate` or result function fails with `VDF
+  error in function '<name>': panic!() in dispatch_accumulate` or
+  `...dispatch_agg_result`.
+- A panic in the `Default` implementation of an aggregate's state type fails
+  the statement before the first row runs, with `Can't initialize function
+  '<name>'; panic!() in dispatch_agg_prerun`.
+
+A panic in a `postrun` hook is also caught but not reported back to SQL —
+the statement finishes with no error. A panic in an aggregate's `clear`
+function is caught too. Because the server reuses one accumulator across all the
+groups in a statement, and `clear` is what resets it, the SDK marks the accumulator
+as poisoned rather than letting the next group run on a stale state. The next
+`accumulate` or result call then fails the statement with `VDF error in function
+'<name>': panic!() in dispatch_clear`.
+</Info>
+
 ## extension! macro
 
 `extension!` generates the VEF entry points the server calls when loading your VEB file. It must appear exactly once in the crate.
@@ -98,6 +144,21 @@ villagesql::extension! {
 `types:` and `requires:` are optional on their own, but `funcs:` must always be present — write `funcs: []` for a type-only extension. A pure-function extension omits `types:`. An `extension!` block with `funcs: []` and no types is valid but produces an extension that does nothing.
 
 `requires:` declares the [preview capabilities](/en/sdk/rust/preview-capabilities) the extension uses, as references to `static` capability objects. It must come last, after a `funcs:` section — include `funcs: []` if the extension registers no functions.
+
+<Info>
+**Changed in 0.0.9-dev.** `main` adds two more keys to `extension!`, after
+`requires:`, so `requires:` no longer has to be last: `on_init: fn` and
+`on_deinit: fn`, each naming a zero-argument function. `on_init` runs at load — `INSTALL EXTENSION`, and every server startup —
+after the `requires:` capabilities are ready. `on_deinit` runs at unload —
+`UNINSTALL EXTENSION` or server shutdown — before those same capabilities go
+away. The two keys are a pair: declaring
+only one is a compile error. A panic inside either hook is caught and written
+to stderr naming the crate and the hook, so it never unwinds into the server.
+Declaring either key needs a server that supports VEF Protocol 5 (VillageSQL
+0.0.8 or later) — on an older server the extension fails to install, with an
+error naming the protocol it needs. Not yet in the published `villagesql`
+crate (0.0.7).
+</Info>
 
 ## func! macro
 
@@ -124,6 +185,48 @@ villagesql::func!(rust_fn, "sql_name", [param_types] -> return_type, state: Stat
 | `deterministic: true` | Optional. Declares the function deterministic — same inputs always produce the same output, no side effects. Only a deterministic function can appear in a generated column or a `CHECK` constraint. Only set this when it's true. |
 | `postrun: postrun_fn` | Optional, only on the `state:`/`prerun:` forms. `fn(&mut StateType)`, called once after the last row, before the SDK drops the state. |
 
+<Info>
+**Changed in 0.0.9-dev.** `buffer_size:` and `deterministic:` may be given in
+any order, and either one alone — a declaration is no longer limited to the
+eight fixed forms shown above. When a declaration also uses `state:` and
+`prerun:` (plus an optional `postrun:`), those still have to come first, right
+after the signature, before `buffer_size:`/`deterministic:`.
+</Info>
+
+<Info>
+**Changed in 0.0.9-dev.** A `String` or `Binary` result larger than
+`buffer_size:` does not fail the statement: the function reports the
+result's full length, the server grows the buffer to fit, and calls the
+function again for that row. If the full length is larger than
+`max_allowed_packet`, the server does not grow the buffer: that row gives a
+warning and `NULL`. Among plain functions, a `state:` row function is the
+exception to the second call: a second call would run its row logic twice
+on the same row, so an oversized result there is an error; size its buffer
+instead with `request_buffer_size` (see
+[Per-statement state](#per-statement-state)) in `prerun:`. Not yet in the published `villagesql` crate (0.0.7).
+</Info>
+
+<Info>
+**Changed in 0.0.9-dev.** A `String`-returning function can also set
+`max_result_length: N`. It sets the width, in characters, of the column that
+holds the result when the server stores it: a `GROUP BY`/`DISTINCT` temp table,
+`CREATE TABLE ... SELECT`, or a `UNION`. Without it, the server sizes that
+column from the argument width, so storing a longer result into it reports a
+truncation — an error in strict SQL mode outside `IGNORE`, a warning
+otherwise — rather than silently cutting it. This is separate from
+`buffer_size:`, which sizes the buffer that the function writes each result
+into — see the note above on what happens when a result outgrows it. The
+server caps `max_result_length` at `VEF_MAX_RESULT_LENGTH` (16
+MiB). Setting it on a function that doesn't return `String` is refused when
+the extension installs. It needs a server that supports VEF Protocol 5
+(VillageSQL 0.0.8 or later) — on an older server the extension fails to
+install, with an error naming the protocol it needs. This is the Rust
+equivalent of the C++ SDK's `.max_result_length()` — see [Custom Buffer
+Sizes](/en/extensions/build/create#custom-buffer-sizes) for the underlying
+sizing rules. A `Binary`-returning function may also set it, on `main`
+only — not yet in the published `villagesql` crate (0.0.7).
+</Info>
+
 **Type constants** for use in `func!`:
 
 | `villagesql::Type::*` | SQL type |
@@ -131,6 +234,12 @@ villagesql::func!(rust_fn, "sql_name", [param_types] -> return_type, state: Stat
 | `villagesql::Type::String` | `STRING` |
 | `villagesql::Type::Real` | `REAL` |
 | `villagesql::Type::Int` | `INT` |
+
+<Info>
+**Changed in 0.0.9-dev.** `main` adds `villagesql::Type::Binary` for a
+`BINARY` parameter or return, needing VEF Protocol 5 or later. Not yet in
+the published `villagesql` crate (0.0.7).
+</Info>
 
 ### Per-statement state
 
@@ -217,6 +326,12 @@ villagesql::agg_func!(result_fn, "sql_name", [param_types] -> return_type,
 | `clear: clear_fn` | `fn(&mut State)`. Resets the accumulator at the start of each group. |
 | `accumulate: accumulate_fn` | `fn(&mut State, &[InValue])`. Folds one row into the accumulator. Runs once per row. Returns nothing — the value only leaves through `result_fn`. |
 | `buffer_size: N` / `deterministic: true` | Optional, but supplied together or not at all — `agg_func!` has no single-option forms like `func!` does. Same meaning as in `func!` when given. |
+
+<Info>
+**Changed in 0.0.9-dev.** `buffer_size:` and `deterministic:` no longer have to
+be given together — either alone works, in either order, the same flexibility
+`func!` gets.
+</Info>
 
 The accumulator is allocated once per statement and dropped when the statement ends — `agg_func!` generates both the prerun that creates it and the postrun that drops it, so you never write either. `clear_fn` is what gives you per-group behavior: with `GROUP BY`, the same accumulator is reused across groups, so any field that must not leak between groups has to be reset there.
 
@@ -334,6 +449,11 @@ villagesql::varargs_func!(impl_fn, "sql_name", [..] -> return_type,
 | `postrun: postrun_fn` | Optional, only on the `state:`/`prerun:` forms — means the same as it does in `func!`: `fn(&mut StateType)`, run once after the last row and before the SDK drops the state. |
 | `buffer_size: N` / `deterministic: true` | Optional, supplied together or not at all. Same meaning as in `func!` when given — for varargs, a fixed value is often the wrong choice, since the result usually grows with the argument count; size it in the prerun with `request_buffer_size` instead. |
 
+<Info>
+**Changed in 0.0.9-dev.** `buffer_size:` and `deterministic:` no longer have to
+be given together — either alone works, in either order.
+</Info>
+
 The bare form has no validation and accepts a zero-argument call — a legitimate choice for a function that's total over every input, but it means the row function alone is responsible for every input it can be handed. Only the `state:` form allocates and drops per-statement state; the prerun-only form uses `PrerunResult<()>` and stores nothing, so there is no postrun for it — such a prerun uses `PrerunResult` only for `error` and `request_buffer_size`, never `set_state`.
 
 ### Inspecting argument types in a prerun
@@ -353,6 +473,18 @@ Because the server validates nothing, a varargs prerun needs to see the argument
 | `custom_name()` | `Option<&str>` — the custom type's name. `Some` only when `is_custom()` is true; `None` for the scalar types. |
 
 Pair `is_custom()` with `custom_name()` to accept exactly one custom type: `is_custom()` alone accepts every custom type in the server.
+
+<Info>
+**Changed in 0.0.9-dev.** `main` adds the `ArgType` method `is_binary()`, `true`
+for a `BINARY` argument, and three more `PrerunArgs` methods, from Protocol 5.
+Not yet in the published `villagesql` crate (0.0.7).
+
+| `PrerunArgs` method | Returns |
+|---|---|
+| `is_const(i: usize)` | `bool` — true when argument `i` is a constant the server can evaluate before the first row: a literal, an expression over literals, or a prepared-statement parameter. A subquery is never a constant. Always `false` below Protocol 5. |
+| `const_at(i: usize)` | `Option<InValue>` — the value of argument `i` if it is a constant, as the function will receive it on every row. `None` if it is not a constant, `i` is out of range, or a `STRING` constant is not valid UTF-8. |
+| `is_const_null(i: usize)` | `bool` — true when argument `i` is a constant NULL. A NULL literal is typed `STRING`, so a prerun that accepts NULL checks this rather than accepting every `STRING` via `is_str()`. |
+</Info>
 
 The `vsql_varargs` example in the SDK repo declares stateful, prerun-only, and bare varargs functions. A stateful varargs function, validated in prerun and carrying a per-statement call counter:
 
@@ -473,6 +605,60 @@ villagesql::custom_type!(
 | `default` | `&str` literal | Optional. A valid string the server encodes at type initialization to verify the callback works. Must encode to exactly `persisted_length` bytes. |
 | `intrinsic_default_fn` | `fn() -> Result<String, String>` | Optional. Computes that string instead of stating it, for a default that cannot be written as a literal. |
 
+<Info>
+**Changed in 0.0.9-dev.** `custom_type!` also accepts `max_persisted_length` in
+place of `persisted_length`, for a type whose on-disk size depends on the value
+rather than one fixed footprint — each value stores only the bytes `encode`
+returns, from 1 up to `max_persisted_length`, so an empty result is rejected.
+Give exactly one of the two keys; giving both is a compile error, and
+`default` must encode to between 1 and `max_persisted_length` bytes. A
+variable-length type needs a server that supports VEF Protocol 5
+(VillageSQL 0.0.8 or later) — on an older server the extension fails to
+install, with an error naming the protocol it needs. `main` also adds two
+optional keys to `custom_type!`, on either the fixed- or variable-length
+form. With a `from_binary: fn(&[u8]) -> Result<Vec<u8>, String>` key, a hex
+or bit literal such as `x'C0A80001'` is read through it as the type's binary
+form, and without it such a literal is an error. A `to_binary: fn(&[u8]) ->
+Result<Vec<u8>, String>` key is the inverse: it registers
+`<type>::to_binary(CUSTOM) -> BINARY`. The server calls that function on its
+own only for a type with `binary_primary: true` (see below); for any other
+type, only an explicit call runs it. For an explicit call, the result
+buffer starts at 1024 bytes or the argument's stored size —
+`persisted_length`, or `max_persisted_length` for a variable-length type —
+whichever is larger, and the server grows it and calls the function again if
+that still isn't enough, the same way an ordinary function's `buffer_size:`
+does (see above). A type with either
+key needs VEF Protocol 5, above the SDK's own floor of Protocol 3.
+`parameterized_type!` takes both keys too, as
+`fn(&[u8], &mut MaybeParams<P>) -> Result<Vec<u8>, String>` for
+`from_binary:` and `fn(&[u8], &P) -> Result<Vec<u8>, String>` for
+`to_binary:` — `from_binary:` gets a `MaybeParams<P>` because a bare
+literal carries no column to read parameters from, while `to_binary:` reads
+an already-typed value and takes its resolved parameters directly. Neither
+key is yet in the published `villagesql` crate (0.0.7). See
+[Custom Types in Rust](/en/sdk/rust/custom-types) for a worked example.
+
+With both `from_binary:` and `to_binary:` given, `custom_type!` and
+`parameterized_type!` also accept `binary_primary: true`, right after
+`to_binary:` — giving it without both is a compile error. It makes the
+type's binary form its primary form, as for MySQL's `VECTOR`: a bare column
+of the type reaches the client in that form, labeled with the binary
+charset (63), so the form must also fit in `max_decode_buffer_length`. Any
+binary-charset value reaching the type — a hex or bit literal, a `_binary`
+string, a `VARBINARY` column, a binary-bound parameter — is then read
+through `from_binary`, where a plain `from_binary:` type without
+`binary_primary` reads only a hex or bit literal that way (see above); a
+value in a text charset is rejected:
+
+```
+ERROR HY000: Type '<extension>.<type>' takes its binary form; to give text, use <type>::from_string()
+```
+
+The choice is permanent: `ALTER EXTENSION ... VERSION` refuses a target
+version that turns `binary_primary` on or off for a type the extension
+keeps. `binary_primary: true` needs VEF Protocol 6, still in development.
+Not yet in the published `villagesql` crate (0.0.7).
+</Info>
 
 The `default` field is not a column default value; an omitted column is `NULL`. It supplies the string the server encodes when it initializes the type, and that happens the first time a statement names the type rather than when the extension installs. Give neither `default` nor `intrinsic_default_fn` and the server encodes the empty string instead. Either way, an encode that returns `Err` fails that statement and leaves the type unusable:
 

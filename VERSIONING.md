@@ -41,6 +41,10 @@ Translated pages cover the shared pages, the Guides and the Tutorial
 included, and the stable server pages. The dev pages are English only. A
 page with no translation in a language is left out of that language's menu.
 
+The Guides do not have version slots, so a guide is translated in the same
+pull request as its English change, with the steps in "Translate what
+changed" below. The release cut does not wait for them.
+
 The `manifest.json.schema.json` files stay at their old paths
 (`mysql-8.4/stable/`, `mysql-8.4/0.0.6/`, and so on), because extension
 manifests name them by their GitHub address.
@@ -84,8 +88,10 @@ The script does these steps, in order:
   the archive.
 - **Promote.** Each server's dev pages replace its stable pages, and a new
   dev copy starts from the new stable.
-- **Notes.** Every `Changed in 0.0.8-dev` note on a shared page or in a
-  snippet becomes normal page text. The script lists each one; read the sentences around it.
+- **Notes.** Every `Changed in 0.0.8-dev` note on a shared page, a guide, a
+  tutorial page, the quickstart, a community page or in a snippet becomes
+  normal page text. The script lists each one, and each sentence that still
+  names the dev release; read the sentences around it.
 - **Labels and redirects.** The menu labels, `dev-releases.mdx`, and
   `past-releases.mdx` name the new numbers, and every version number keeps
   resolving.
@@ -95,7 +101,8 @@ The script does these steps, in order:
 ### 2. Translate what changed
 
 Translate into ja, ko, zh, and pt-BR only what changed in the English pages
-since the last cut. Keep every translated sentence whose English did not
+since the last cut. The Guides are already translated, because each guide
+change carries its own translation. Keep every translated sentence whose English did not
 change, translate new and changed text, and delete text that English removed.
 A new page is translated in full.
 
@@ -111,10 +118,11 @@ A new page is translated in full.
 - **Mechanical check:**
   `python3 ~/scripts/check_translations.py --docs . --version stable --langs ja,ko,zh,pt-BR`.
   It exits 1 when it finds no pages.
-- **Review: Gemini (`agy`),** one call per changed page, comparing the
-  translation with English. A Fable helper per language then checks each
-  finding against English and applies the correct ones. English is the
-  authority, not the reviewer.
+- **Review: Gemini 4 Neon (`agy --model gemini-4-neon-high`),** one call per
+  changed page, comparing the translation with English. Name the model: the
+  default model stalled with no output on ja, ko, and zh pages. A Fable
+  helper per language then checks each finding against English and applies
+  the correct ones. English is the authority, not the reviewer.
 
 Then make the 9.7 server-page translations from the 8.4 ones, with no second
 translation run:

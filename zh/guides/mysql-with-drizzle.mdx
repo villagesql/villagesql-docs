@@ -1,7 +1,7 @@
 ---
 title: "Next.js 和 Drizzle 搭配 MySQL"
 sidebarTitle: "Next.js 搭配 Drizzle"
-description: "如何使用 Drizzle ORM 和 mysql2 驱动将 Next.js App Router 应用程序连接到 MySQL：模式定义、使用 drizzle-kit 迁移、Server Components、Server Actions，以及会提供过期数据库行的静态渲染陷阱。"
+description: "通过 Drizzle ORM 和 mysql2 驱动把 Next.js App Router 应用连接到 MySQL：定义模式、用 drizzle-kit 生成并运行迁移、在 Server Component 中读取、用 Server Action 插入，并独立于 ORM 验证写入，还解释会返回过期数据的静态渲染陷阱。"
 keywords: "nextjs mysql drizzle, drizzle orm mysql, drizzle-kit migrate, nextjs server action mysql, mysql2 nextjs, drizzle mysql2 driver, nextjs app router database, drizzle orm mysql2"
 ---
 
@@ -9,7 +9,7 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-Drizzle ORM 是一个 TypeScript 查询构建器，它从模式文件生成 SQL 迁移，并为您提供带类型的查询 API，而没有自己的中间查询语言。本指南通过 Drizzle 和 `mysql2` 驱动将 Next.js App Router 应用程序连接到 MySQL，涵盖模式、迁移、从 Server Component 读取以及从 Server Action 写入。它假设已有一个用 `create-next-app --src-dir` 搭建好的应用，该命令会设置代码示例所使用的 `@/*` 导入别名。
+Drizzle ORM 是一个 TypeScript 查询构建器，它从模式文件生成 SQL 迁移，并为您提供带类型的查询 API，而没有自己的中间查询语言。本指南通过 Drizzle 和 `mysql2` 驱动将 Next.js App Router 应用程序连接到 MySQL，涵盖模式、迁移、从 Server Component 读取以及从 Server Action 写入。它假设已有一个用 `create-next-app --src-dir --no-cache-components` 搭建好的应用，该命令会设置代码示例所使用的 `@/*` 导入别名。
 
 ## 安装 Drizzle 和 MySQL 驱动 {#install-drizzle-and-the-mysql-driver}
 
@@ -25,8 +25,12 @@ npm install -D drizzle-kit tsx dotenv
 在 `.env` 中设置连接字符串：
 
 ```bash
-DATABASE_URL="mysql://drizzle_app:your_password@127.0.0.1:3306/your_database"
+DATABASE_URL="mysql://drizzle_app:your_password@127.0.0.1:3306/your_database?allowPublicKeyRetrieval=true"
 ```
+
+应用和 `drizzle-kit` 都会读取 `allowPublicKeyRetrieval=true` 参数。如果没有它，每当服务器没有该用户的缓存登录时，`mysql2` 3.26 及更高版本都会以 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED` 拒绝登录：创建用户之后、`FLUSH PRIVILEGES` 之后，以及每次服务器重启之后。驱动的错误信息说明了此参数所接受的风险：在不使用 TLS 的连接上，网络路径上的人可以用自己的 RSA 密钥替换服务器的密钥。到 `127.0.0.1` 的连接不经过网络。对于另一台机器上的服务器，请改用驱动的 `ssl` 选项通过 TLS 连接。
+
+早于 3.26 的 `mysql2` 版本无需此设置即可登录。这些版本无法识别此设置，因此会在每个新连接上输出 `Ignoring invalid configuration option passed to Connection: allowPublicKeyRetrieval`，然后照常登录。
 
 ## 创建数据库用户 {#create-the-database-user}
 
@@ -143,7 +147,7 @@ posts
 
 ## 创建数据库客户端 {#create-the-database-client}
 
-`mysql2` 驱动通过连接池进行连接，Drizzle 包装该连接池：
+`mysql2` 驱动通过连接池进行连接，Drizzle 包装该连接池。在开发模式下，每次保存此模块或它导入的文件（例如 `schema.ts`）时，Next.js 都会重新运行此模块。每次保存都创建新连接池会让旧连接保持打开，因此请把连接池缓存在 `globalThis` 上，让每次重新运行都复用同一个连接池。[Next.js 搭配 MySQL](/zh/guides/nextjs-mysql) 介绍了对普通 `mysql2` 连接池使用同一模式的方法：
 
 ```typescript src/db/index.ts
 import { drizzle } from "drizzle-orm/mysql2";
@@ -154,7 +158,16 @@ if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL is not set");
 }
 
-const poolConnection = mysql.createPool(process.env.DATABASE_URL);
+const globalForDb = globalThis as unknown as {
+  poolConnection: mysql.Pool | undefined;
+};
+
+const poolConnection =
+  globalForDb.poolConnection ?? mysql.createPool(process.env.DATABASE_URL);
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.poolConnection = poolConnection;
+}
 
 export const db = drizzle(poolConnection, { schema, mode: "default" });
 ```
@@ -255,6 +268,7 @@ Route (app)
 ┌ ƒ /
 └ ○ /_not-found
 
+○  (Static)   prerendered as static content
 ƒ  (Dynamic)  server-rendered on demand
 ```
 

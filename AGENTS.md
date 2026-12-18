@@ -26,7 +26,7 @@ This is a Mintlify documentation site:
 
 ## Working relationship
 - You can push back on ideas-this can lead to better documentation. Cite sources and explain your reasoning when you do so
-- ALWAYS ask for clarification rather than making assumptions
+- When a fact is unclear, check the source or a live server; ask only when neither settles it
 - NEVER lie, guess, or make up anything
 
 ## Project context
@@ -47,17 +47,17 @@ VillageSQL's key differentiator is its extension framework. When documenting ext
 
 - **Installation syntax**: `INSTALL EXTENSION extension_name;`
 - **Verification**: `SELECT * FROM INFORMATION_SCHEMA.EXTENSIONS;` lists all installed extensions
-- **Built-in extensions**: When building from source, `vsql_complex` and `vsql_simple` are included. Other extensions are available in separate GitHub repositories.
+- **Built-in extensions**: Which extensions each install method ships is decided in villagesql-server: `villagesql/dev_server/bundled_extensions.txt` for the install script and the release tarball, `docker/server/Dockerfile` for the Docker image, and `villagesql/CMakeLists.txt` for the example extensions. Read them there; do not copy the list.
 - **Example extensions**:
-  - `vsql_complex`: Complex number data types (included in source builds)
-  - `vsql_simple`: Minimal demonstration extension (included in source builds)
+  - `vsql_complex`: Complex number data types
+  - `vsql_simple`: Minimal demonstration extension
   - `vsql_uuid`: UUID generation and validation ([repo](https://github.com/villagesql/vsql-uuid))
   - `vsql_crypto`: Cryptographic functions ([repo](https://github.com/villagesql/vsql-crypto))
   - `vsql_network_address`: IPv4, IPv6, and MAC address types ([repo](https://github.com/villagesql/vsql-network-address))
   - `vsql_ai`: AI prompting via SQL ([repo](https://github.com/villagesql/vsql-ai))
 
 ### Installation Methods
-1. Build from source: Follow instructions at villagesql.com/build
+The install script, Docker, a release tarball, or a source build. The install pages under `en/` own the steps.
 
 ### Key URLs
 - Installation: https://villagesql.com/install
@@ -125,7 +125,7 @@ the shared body, and both were measured:
 - Skip frontmatter on any MDX file
 - Use absolute URLs for internal links
 - Include untested code examples
-- Make assumptions - always ask for clarification
+- Make assumptions - check the source or a live server first
 
 ## Common mistakes
 - Do not apply MySQL UDF concepts (`SONAME`, `mysql.func`, `information_schema.routines`) to VEF — they don't apply

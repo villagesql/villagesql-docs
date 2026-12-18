@@ -13,11 +13,11 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
   Este guia requer o VillageSQL 0.0.4 ou posterior.
 </Note>
 
-As funções de string internas do MySQL — `LIKE`, `SOUNDEX`, `LEVENSHTEIN` — cobrem a correspondência básica, mas nenhuma delas fornece uma pontuação contínua de similaridade que você possa usar para ordenar ou aplicar um limiar. A extensão `vsql_trgm` do VillageSQL adiciona similaridade baseada em trigramas: um número entre 0 e 1 que mede o quanto duas strings se parecem, para que você possa classificar resultados e filtrar por similaridade em uma única consulta.
+As funções de string internas do MySQL — `LIKE` e `SOUNDEX` — cobrem a correspondência básica, mas nenhuma delas fornece uma pontuação contínua de similaridade que você possa usar para ordenar ou aplicar um limiar. A extensão `vsql_trgm` do VillageSQL adiciona similaridade baseada em trigramas: um número entre 0 e 1 que mede o quanto duas strings se parecem, para que você possa classificar resultados e filtrar por similaridade em uma única consulta.
 
 ## Como os trigramas funcionam {#how-trigrams-work}
 
-Um trigrama é um grupo de 3 caracteres consecutivos. A `vsql_trgm` converte a entrada para minúsculas, divide-a nos caracteres não alfanuméricos, preenche cada palavra com dois espaços à esquerda e um espaço à direita e, em seguida, desliza uma janela de 3 caracteres por cada palavra preenchida. A similaridade é o número de trigramas que as duas entradas compartilham, dividido pelo número de trigramas distintos entre ambas — o tamanho da união, não o tamanho do conjunto maior.
+Um trigrama é um grupo de 3 caracteres consecutivos. A `vsql_trgm` converte a entrada para minúsculas, divide-a em todo caractere que não seja uma letra ou um dígito ASCII, preenche cada palavra com dois espaços à esquerda e um espaço à direita e, em seguida, desliza uma janela de 3 caracteres por cada palavra preenchida. A similaridade é o número de trigramas que as duas entradas compartilham, dividido pelo número de trigramas distintos entre ambas — o tamanho da união, não o tamanho do conjunto maior.
 
 ```
 "cat" → pad to "  cat " → ["  c", " ca", "cat", "at "]
@@ -25,7 +25,20 @@ Um trigrama é um grupo de 3 caracteres consecutivos. A `vsql_trgm` converte a e
 shared: 2, union: 4 + 4 − 2 = 6 → similarity 0.333
 ```
 
-Duas coisas a saber sobre strings com várias palavras: elas são **convertidas para minúsculas** antes do processamento, portanto `"Cat"` e `"cat"` produzem os mesmos trigramas. Elas também são **divididas nos caracteres não alfanuméricos**, portanto cada palavra é preenchida e dividida em trigramas de forma independente — `"hello world"` produz trigramas a partir de `"  hello "` e `"  world "` separadamente, não a partir de uma única string preenchida. Não existe o trigrama `"o w"` nem `" wo"`.
+Duas coisas a saber sobre strings com várias palavras: elas são **convertidas para minúsculas** antes do processamento, portanto `"Cat"` e `"cat"` produzem os mesmos trigramas. Elas também são **divididas nos caracteres que não são letras nem dígitos ASCII**, portanto cada palavra é preenchida e dividida em trigramas de forma independente — `"hello world"` produz trigramas a partir de `"  hello "` e `"  world "` separadamente, não a partir de uma única string preenchida. Não existe o trigrama `"o w"`.
+
+<Info>
+**Alterado na 0.0.9-dev.** A `vsql_trgm` 0.0.6 constrói os trigramas a partir de
+caracteres Unicode inteiros, em vez de bytes. As palavras são sequências de
+letras Unicode, marcas de combinação e dígitos decimais, portanto texto não
+ASCII, como `数据库`, `José` e `привет`, produz trigramas corretamente, e
+aplica-se a conversão simples de um para um do Unicode para minúsculas —
+`'ПРИВЕТ'` corresponde a `'привет'`, mas `Σ` é convertido para minúsculas
+apenas como `σ`, nunca como a forma final `ς`. Esta versão requer o VillageSQL
+0.0.8 ou posterior: o servidor então converte primeiro cada argumento para
+`utf8mb4`, e um valor VARBINARY que não seja UTF-8 válido faz a consulta
+inteira falhar com `ERROR 3854`.
+</Info>
 
 A similaridade varia de 0 (nada em comum) a 1 (idênticas).
 
@@ -73,19 +86,35 @@ SELECT vsql_trgm.trgm_distance('mysql', 'mysqk');  -- 0.5
 
 ## Encontrando correspondências aproximadas em uma tabela {#finding-near-matches-in-a-table}
 
-O uso mais comum: encontrar linhas que se assemelham a um termo de busca.
+O uso mais comum é encontrar linhas que se assemelham a um termo de busca. Um termo de busca costuma ser uma palavra, e o nome de um produto tem várias, então pontue o termo contra a parte mais próxima de cada nome com `trgm_word_similarity`:
 
 ```sql
+CREATE TABLE products (name VARCHAR(100));
+INSERT INTO products VALUES
+    ('Adidas Ultraboost Running Shoes'), ('Adidas Samba'),
+    ('Addidas Superstar'), ('Adidos Gazelle'), ('Nike Air Max');
+
 SELECT
     name,
-    vsql_trgm.trgm_similarity(name, 'adidas') AS score
+    vsql_trgm.trgm_word_similarity('adidas', name) AS score
 FROM products
-WHERE vsql_trgm.trgm_similarity(name, 'adidas') > 0.3
+WHERE vsql_trgm.trgm_word_similarity('adidas', name) >= 0.5
 ORDER BY score DESC
 LIMIT 10;
 ```
 
-Isso lida com erros de digitação, grafias alternativas e correspondências parciais — casos em que `LIKE '%adidas%'` falharia.
+```
++---------------------------------+--------------------+
+| name                            | score              |
++---------------------------------+--------------------+
+| Adidas Ultraboost Running Shoes |                  1 |
+| Adidas Samba                    |                  1 |
+| Addidas Superstar               | 0.6666666666666666 |
+| Adidos Gazelle                  | 0.5714285714285714 |
++---------------------------------+--------------------+
+```
+
+Com um corte de 0.5, abaixo do 0.6 que `trgm_word_similar` usa, a consulta também encontra as grafias erradas `Addidas` e `Adidos`, que `LIKE '%adidas%'` não encontra. `trgm_similarity` compara o nome inteiro com o termo, então um nome longo tem pontuação baixa: `trgm_similarity('Adidas Ultraboost Running Shoes', 'adidas')` retorna 0.21875, abaixo do limiar de 0.3 de `trgm_similar`.
 
 ## Similaridade de palavras {#word-similarity}
 
@@ -119,25 +148,13 @@ Isso é útil para depurar por que duas strings recebem a pontuação que recebe
 
 ## Referência de funções {#function-reference}
 
-| Função | Retorna | Observações |
-|---|---|---|
-| `trgm_similarity(a, b)` | REAL | pontuação de similaridade de 0 a 1 |
-| `trgm_distance(a, b)` | REAL | 1 − similaridade |
-| `trgm_similar(a, b)` | INT | 1 se similaridade ≥ 0.3 |
-| `trgm_similar_threshold(a, b, t)` | INT | 1 se similaridade ≥ t |
-| `trgm_word_similarity(a, b)` | REAL | pontuação da melhor correspondência de substring |
-| `trgm_word_distance(a, b)` | REAL | 1 − word_similarity |
-| `trgm_word_similar(a, b)` | INT | 1 se word_similarity ≥ 0.6 |
-| `trgm_strict_word_similarity(a, b)` | REAL | pontuação alinhada aos limites das palavras |
-| `trgm_strict_word_distance(a, b)` | REAL | 1 − strict_word_similarity |
-| `trgm_strict_word_similar(a, b)` | INT | 1 se strict_word_similarity ≥ 0.5 |
-| `trgm_show(text)` | TEXT | array JSON de trigramas |
+A [página da vsql_trgm](/pt-BR/extensions/vsql-trgm) lista todas as funções com seus argumentos, tipo de retorno e limiar.
 
 ## Limitações conhecidas {#known-limitations}
 
-**Sem aceleração por índice.** Uma capability Preview para tipos de índice personalizados é distribuída com o SDK de extensões, mas o DDL que anexaria um índice é recusado em todas as compilações (`ERROR 3219: Extended Index feature not yet implemented`), portanto `WHERE trgm_similarity(col, 'term') > 0.3` requer uma varredura completa da tabela. Para tabelas grandes, faça uma pré-filtragem com `LIKE` ou com busca de texto completo para reduzir o conjunto de candidatos e, em seguida, recalcule a pontuação com `trgm_similarity`.
+**Sem aceleração por índice.** A `vsql_trgm` não fornece um tipo de índice, portanto `WHERE trgm_similarity(col, 'term') > 0.3` requer uma varredura completa da tabela. Para tabelas grandes, faça uma pré-filtragem com `LIKE` ou com busca de texto completo para reduzir o conjunto de candidatos e, em seguida, recalcule a pontuação com `trgm_similarity`.
 
-**Sem limiar em nível de sessão.** As funções `set_limit()` / `show_limit()` do PostgreSQL não podem ser implementadas no VEF (as funções do VEF não mantêm estado). Use `trgm_similar_threshold(a, b, t)` para passar o limiar explicitamente.
+**Sem limiar em nível de sessão.** As funções `set_limit()` / `show_limit()` do PostgreSQL não têm equivalente, porque a `vsql_trgm` não mantém estado de sessão. Use `trgm_similar_threshold(a, b, t)` para passar o limiar explicitamente.
 
 **Sem retorno de array.** A `trgm_show` retorna uma string JSON em vez de um tipo de array nativo.
 

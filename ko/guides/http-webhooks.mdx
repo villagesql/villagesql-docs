@@ -1,13 +1,15 @@
 ---
-title: "트리거에서 웹훅 보내기"
+title: "MySQL 웹훅 연동: 트리거에서 웹훅 보내기"
 sidebarTitle: "HTTP 웹훅"
-description: "VillageSQL의 vsql_http 확장을 사용하여 MySQL 트리거에서 HTTP 웹훅을 보내는 방법 — INSERT, UPDATE, DELETE 시 행 변경을 외부 서비스로 자동으로 푸시하기."
+description: "트리거와 VillageSQL의 vsql_http 확장으로 행이 바뀔 때 MySQL에서 웹훅을 보내는 방법입니다. 기본 웹훅 트리거, 타임아웃 제어, UPDATE와 DELETE 트리거, 인증, 운영 전에 알아야 할 주의 사항, 웹훅 때문에 쓰기가 느려질 때의 해결을 다룹니다."
 keywords: "mysql webhook trigger, mysql http trigger, mysql after insert webhook, mysql push notification, vsql_http trigger"
 ---
 
 import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
+
+행이 바뀔 때 MySQL에서 웹훅을 보내려면 VillageSQL의 `vsql_http` 확장을 설치하고 `AFTER INSERT`, `AFTER UPDATE`, 또는 `AFTER DELETE` 트리거에서 `vsql_http.http_post()`를 호출하세요. 이 페이지는 보내는 방향, 즉 MySQL이 외부 엔드포인트를 호출하는 경우를 다룹니다. 반대로 HTTP를 통해 MySQL에 행을 쓰려면 [MySQL 테이블을 REST API로 공개하는 방법](/ko/guides/rest-api-from-tables)을 참조하세요.
 
 외부 시스템을 데이터베이스와 동기화하려면 보통 폴링이 필요합니다 — 외부 서비스가 주기적으로 여러분의 API에 변경 사항을 조회하거나, 애플리케이션 코드가 모든 쓰기 후에 이벤트를 발행합니다. VillageSQL의 `vsql_http` 확장을 사용하면 트리거가 HTTP 요청을 직접 보낼 수 있으므로, 애플리케이션 계층의 이벤트 발행 없이도 행이 바뀌는 순간 외부 시스템에 알림이 갑니다.
 
@@ -43,7 +45,7 @@ END$$
 DELIMITER ;
 ```
 
-결과는 `@ignored`에 할당됩니다 — 트리거는 응답을 사용하지 않지만, 할당이 "result not used" 경고를 억제합니다. NULL은 연결이 실패했다는 뜻이며, 어느 쪽이든 트리거는 완료되고 INSERT는 진행됩니다.
+결과는 `@ignored`에 할당되는데, 트리거는 결과 집합을 반환할 수 없기 때문입니다. 단독 `SELECT`는 `ERROR 1415 (0A000): Not allowed to return a result set from a trigger`를 발생시킵니다. NULL은 연결이 실패했다는 뜻이며, 어느 쪽이든 트리거는 완료되고 INSERT는 진행됩니다.
 
 ## 타임아웃 제어 {#controlling-timeouts}
 
@@ -136,7 +138,7 @@ DELIMITER ;
 
 **트리거는 동기적입니다.** HTTP 호출은 완료되거나 타임아웃될 때까지 블로킹됩니다. 느리거나 다운된 웹훅 엔드포인트는 그 테이블에 대한 모든 쓰기를 붙잡습니다. 항상 짧은 타임아웃(2–5초)을 설정하고, 엔드포인트가 즉시 응답하도록 설계하세요(작업을 큐에 넣고, 인라인으로 처리하지 마세요).
 
-**실패는 기본적으로 조용합니다.** HTTP 호출이 NULL을 반환하면(연결 실패) 트리거는 오류를 발생시키지 않고 쓰기는 성공합니다 — 경고가 curl의 오류 메시지를 담지만, 트리거 안의 어떤 것도 그것을 검사하지 않습니다. 2xx가 아닌 응답도 조용히 반환됩니다 — `http_post()`는 상태 코드와 관계없이 JSON을 반환하며, 트리거는 그것을 검사하지 않습니다. 신뢰할 수 있는 전달이 중요하다면 대신 트랜잭션 아웃박스 패턴을 사용하세요: 같은 트랜잭션에서 이벤트를 `outbox` 테이블에 쓴 다음, 별도의 프로세스로 전달합니다.
+**실패는 기본적으로 조용합니다.** HTTP 호출이 NULL을 반환하면(연결 실패) 트리거는 오류를 발생시키지 않고 쓰기는 성공합니다. curl의 오류 메시지를 담은 경고는 트리거에서 클라이언트로 전달되지 않으며, 트리거 안의 어떤 것도 그것을 검사하지 않습니다. 2xx가 아닌 응답도 조용히 반환됩니다 — `http_post()`는 상태 코드와 관계없이 JSON을 반환하며, 트리거는 그것을 검사하지 않습니다. 신뢰할 수 있는 전달이 중요하다면 대신 트랜잭션 아웃박스 패턴을 사용하세요: 같은 트랜잭션에서 이벤트를 `outbox` 테이블에 쓴 다음, 별도의 프로세스로 전달합니다.
 
 **트리거는 행마다 한 번 실행됩니다.** `FOR EACH ROW`는 대량 `UPDATE orders SET status = 'shipped'`가 1000행에 영향을 주면 1000번의 웹훅 호출을 보낸다는 뜻입니다. 이것은 엔드포인트에 과부하를 주고 연결 한도를 소진할 수 있습니다. 대량 작업에는 트리거를 억제하거나 아웃박스 패턴을 사용하세요.
 
@@ -148,7 +150,7 @@ DELIMITER ;
 |:---|:---|
 | 쓰기가 느려짐 | 웹훅 엔드포인트가 느림 — `http_request()` 옵션에 짧은 타임아웃을 설정하세요 |
 | 생성 시 트리거 본문 오류 | `CREATE TRIGGER` 전에 `DELIMITER $$`가 설정되어 있는지 확인하세요 |
-| 웹훅이 수신되지 않음 | NULL 반환은 연결 실패를 뜻합니다 — `SHOW WARNINGS`로 curl의 오류 메시지를 확인하고, 서버 호스트에서의 네트워크 접근을 검증하세요 |
+| 웹훅이 수신되지 않음 | NULL 반환은 요청 실패를 뜻합니다 — 같은 호출을 `SELECT`로 실행하고, `SHOW WARNINGS`로 curl의 오류 메시지를 확인하고, 서버 호스트에서의 네트워크 접근을 검증하세요 |
 | 대량 UPDATE 시 웹훅 호출이 너무 많음 | `IF NEW.col != OLD.col`로 가드하거나 배치 작업에는 트리거를 억제하세요 |
 
 ## 다음 단계 {#next-steps}

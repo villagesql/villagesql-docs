@@ -1,7 +1,7 @@
 ---
-title: "Encrypting Columns in MySQL"
+title: "MySQL Column Encryption with AES_ENCRYPT: Use CBC, Not the Default ECB"
 sidebarTitle: "Encrypting Columns"
-description: "How to encrypt sensitive column data in MySQL — why MySQL's AES_ENCRYPT uses an insecure default mode, and how VillageSQL's encrypt() fixes it automatically."
+description: "Encrypt individual MySQL columns with AES_ENCRYPT, see why the default ECB mode leaks repeated values, and use CBC with a random IV by hand or with VillageSQL's encrypt()."
 keywords: "mysql encrypt column, mysql AES_ENCRYPT secure, mysql column encryption, mysql encrypt PII, mysql aes cbc iv, mysql encrypt decrypt data"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-MySQL has `AES_ENCRYPT()` built in. The problem is that its default mode — `aes-128-ecb` — is insecure. ECB encryption is deterministic: the same plaintext encrypted with the same key always produces the same ciphertext. An attacker who sees your encrypted column can spot repeated values without ever knowing the key. VillageSQL's `encrypt()` uses CBC mode with a random IV automatically, so identical inputs produce different output every time.
+To encrypt a column in MySQL safely, set `block_encryption_mode` to `aes-256-cbc`, encrypt each value with `AES_ENCRYPT(value, key, iv)` and a random 16-byte IV from `RANDOM_BYTES(16)`, and store the ciphertext and the IV in `VARBINARY` columns. Without that setting, `AES_ENCRYPT(value, key)` uses the default mode, `aes-128-ecb`, which is not safe for real data. ECB encryption is deterministic: the same plaintext encrypted with the same key always produces the same ciphertext. An attacker who sees your encrypted column can spot repeated values without ever knowing the key. VillageSQL's `encrypt()` uses CBC mode with a random IV automatically, so identical inputs produce different output every time.
+
+## Column Encryption, Tablespace Encryption, and TLS
+
+MySQL can encrypt data in three places:
+
+| Kind | What it protects |
+|:---|:---|
+| Column encryption (this page) | The values in the columns you choose. A user who can read the table but does not hold the key sees only ciphertext. |
+| Tablespace encryption | InnoDB table files on disk. It needs a keyring loaded in the server. |
+| TLS | Traffic between the client and the server. |
+
+[MySQL Security Hardening](/en/guides/security-hardening) covers TLS connections.
 
 ## The MySQL Default: ECB Mode
 
@@ -77,17 +89,28 @@ No IV column, no IV parameter in queries. Two rows with the same SSN produce dif
 
 ### Key sizes
 
-| Cipher type | Key length | When to use |
-|:---|:---|:---|
-| `'aes'` or `'aes-128'` | 16 bytes | Lower-sensitivity data, performance-sensitive workloads |
-| `'aes-192'` | 24 bytes | Intermediate security |
-| `'aes-256'` | 32 bytes | PII, financial data, anything regulated — recommended default |
-
-A key shorter than the cipher requires raises `ERROR 3200: VDF error in function 'encrypt': key too short for <cipher>: need N bytes, got M` — it is not zero-padded. A longer key is silently truncated. Use exactly 16, 24, or 32 bytes.
+The cipher type sets the key length: 16 bytes for `'aes'` and `'aes-128'`, 24 for `'aes-192'`, and 32 for `'aes-256'`. A shorter key raises an error, and a longer key is silently truncated, so use exactly that length. [AES key sizes](/en/guides/symmetric-encryption#aes-key-sizes) has the details.
 
 ### What to store
 
-The `VARBINARY` column holds the IV (16 bytes) prepended to the ciphertext. PKCS7 padding always adds a full extra AES block (16 bytes) when the plaintext length is already an exact multiple of 16 — it's never zero bytes of padding. So the safe formula is plaintext length + 32 bytes total (16 for the IV, up to 16 for padding). Size the column with headroom:
+The `VARBINARY` column holds the IV (16 bytes) prepended to the ciphertext. PKCS7 padding always adds a full extra AES block (16 bytes) when the plaintext length is already an exact multiple of 16, so the padding is never zero bytes. As a result, the safe formula is plaintext length + 32 bytes total (16 for the IV, up to 16 for padding). `LENGTH()` shows the stored size for 15, 16, and 17 bytes of plaintext:
+
+```sql
+SET @key = 'my-32-byte-key-for-aes-256-here!';
+SELECT LENGTH(encrypt(REPEAT('x', 15), @key, 'aes-256')) AS len_15,
+       LENGTH(encrypt(REPEAT('x', 16), @key, 'aes-256')) AS len_16,
+       LENGTH(encrypt(REPEAT('x', 17), @key, 'aes-256')) AS len_17;
+```
+
+```
++--------+--------+--------+
+| len_15 | len_16 | len_17 |
++--------+--------+--------+
+|     32 |     48 |     48 |
++--------+--------+--------+
+```
+
+Size the column with headroom:
 
 ```sql
 -- For strings up to ~200 chars: VARBINARY(255) is sufficient
@@ -114,7 +137,7 @@ Not in the database. The key belongs in a secrets manager (AWS Secrets Manager, 
 
 #### Can I search on encrypted columns?
 
-Not directly. Decrypting every row to find a match is a full table scan. Common patterns: store a deterministic hash of the value alongside the encrypted column for equality lookups (`sha256(ssn)` for SSN lookup), or decrypt in the application layer and build an encrypted search index.
+Not directly. Decrypting every row to find a match is a full table scan. Common patterns: store a deterministic hash of the value alongside the encrypted column for equality lookups (`digest(ssn, 'sha256')` for SSN lookup), or decrypt in the application layer and build an encrypted search index.
 
 #### What happens if I lose the key?
 
@@ -122,7 +145,7 @@ The data is unrecoverable. Back up keys separately from the database. Consider e
 
 #### Can I encrypt a column with a DEFAULT expression?
 
-Not currently. Non-deterministic functions (which `encrypt()` is, due to the random IV) can't be used in DEFAULT expressions. Generate the encrypted value in each INSERT.
+No. VillageSQL rejects an extension function that is registered as non-deterministic, as `encrypt()` is because of the random IV, in a `DEFAULT` expression. Generate the encrypted value in each INSERT.
 
 ## Troubleshooting
 

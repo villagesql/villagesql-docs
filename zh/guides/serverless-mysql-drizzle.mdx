@@ -1,7 +1,7 @@
 ---
 title: "在无服务器运行时上使用 Drizzle 连接 MySQL"
 sidebarTitle: "无服务器与 Drizzle"
-description: "为什么连接池在无服务器运行时上的工作方式与在长期运行的 Node 服务器上不同，以及每次函数调用都新建连接如何在并发负载下耗尽 MySQL 的连接限制。"
+description: "在无服务器运行时上用 Drizzle ORM 和 mysql2 连接 MySQL 时，连接池为何与长期运行的 Node 服务器表现不同。本指南用一个 Hono 应用实测：每个请求新建连接如何在并发负载下耗尽 MySQL 连接数，在处理程序之外只创建一次连接池如何修复，并说明本指南测试了什么、没有测试什么。"
 keywords: "mysql serverless, drizzle orm serverless, mysql connection pooling serverless, hono mysql, mysql2 serverless, mysql too many connections, serverless cold start database, max_user_connections mysql, mysql lambda connections"
 ---
 
@@ -52,13 +52,17 @@ npm view drizzle-orm dist-tags
 npm view drizzle-kit dist-tags
 ```
 
-在撰写本文时，`drizzle-orm` 的 `latest` 解析为 `0.45.2`，`drizzle-kit` 的解析为 `0.31.10`，两者都是稳定版本，而不是候选发布版本。
+这两个包的 `latest` 目前都解析为稳定版本，而不是候选发布版本。
 
 在 `.env` 中设置连接字符串：
 
 ```bash
-DATABASE_URL="mysql://serverless_app:your_password@127.0.0.1:3306/serverless_guide"
+DATABASE_URL="mysql://serverless_app:your_password@127.0.0.1:3306/serverless_guide?allowPublicKeyRetrieval=true"
 ```
+
+应用和 `drizzle-kit` 都会读取 `allowPublicKeyRetrieval=true` 参数。如果没有它，每当服务器没有该用户的缓存登录时，`mysql2` 3.26 及更高版本都会以 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED` 拒绝登录：创建用户之后、`FLUSH PRIVILEGES` 之后，以及每次服务器重启之后。驱动的错误信息说明了此参数所接受的风险：在不使用 TLS 的连接上，网络路径上的人可以用自己的 RSA 密钥替换服务器的密钥。到 `127.0.0.1` 的连接不经过网络。对于另一台机器上的服务器，请改用驱动的 `ssl` 选项通过 TLS 连接。
+
+早于 3.26 的 `mysql2` 版本无需此设置即可登录。这些版本无法识别此设置，因此会在每个新连接上输出 `Ignoring invalid configuration option passed to Connection: allowPublicKeyRetrieval`，然后照常登录。
 
 ## 定义模式并运行迁移 {#define-the-schema-and-run-the-migration}
 
@@ -199,10 +203,7 @@ npx autocannon -c 30 -d 5 http://localhost:3000/posts
 在突发期间，每 150ms 用 `SELECT COUNT(*) FROM information_schema.processlist WHERE user = 'serverless_app'` 采样 `serverless_app` 的活动连接数，显示该计数攀升到并超过了 15 个连接的上限（最高的几个样本为 15、15、16、17、17、17、17、25）。那 `3614` 个非 2xx 响应就是触及该上限的结果。上面的处理程序捕获错误并在每个 `503` 的响应体中返回它，因此失败的响应携带的是这个：
 
 ```
-Error: User 'serverless_app' has exceeded the 'max_user_connections' resource (current value: 15)
-    code: 'ER_USER_LIMIT_REACHED',
-    errno: 1226,
-    sqlState: '42000',
+{"error":"User 'serverless_app' has exceeded the 'max_user_connections' resource (current value: 15)"}
 ```
 
 这一切都不是 `MAX_USER_CONNECTIONS` 特有的。一台完全没有按用户限制的服务器会显示同样攀升的计数，只不过是针对 `max_connections`，并在达到服务器范围的上限时报出同样的错误，只是名称不同（`ERROR 1040 (08004): Too many connections`）。按用户的上限使得这个问题可以再现，而不会干扰同一服务器上运行的任何其他东西。
