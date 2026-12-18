@@ -1,7 +1,7 @@
 ---
-title: "Criptografando Colunas no MySQL"
+title: "Criptografia de Colunas no MySQL com AES_ENCRYPT: Use CBC, Não o ECB Padrão"
 sidebarTitle: "Criptografando Colunas"
-description: "Como criptografar dados sensíveis de colunas no MySQL — por que o AES_ENCRYPT do MySQL usa um modo padrão inseguro e como o encrypt() do VillageSQL corrige isso automaticamente."
+description: "Criptografe colunas individuais do MySQL com AES_ENCRYPT, veja por que o modo ECB padrão vaza valores repetidos e use CBC com um IV aleatório manualmente ou com o encrypt() do VillageSQL."
 keywords: "mysql encrypt column, mysql AES_ENCRYPT secure, mysql column encryption, mysql encrypt PII, mysql aes cbc iv, mysql encrypt decrypt data"
 ---
 
@@ -9,7 +9,19 @@ import VillagesqlBanner from '/snippets/villagesql-banner.mdx';
 
 <VillagesqlBanner />
 
-O MySQL tem `AES_ENCRYPT()` nativo. O problema é que o modo padrão dele — `aes-128-ecb` — é inseguro. A criptografia ECB é determinística: o mesmo texto em claro criptografado com a mesma chave sempre produz o mesmo texto cifrado. Um atacante que vê a sua coluna criptografada consegue identificar valores repetidos sem nunca conhecer a chave. O `encrypt()` do VillageSQL usa o modo CBC com um IV aleatório automaticamente, então entradas idênticas produzem saídas diferentes a cada vez.
+Para criptografar uma coluna no MySQL com segurança, defina `block_encryption_mode` como `aes-256-cbc`, criptografe cada valor com `AES_ENCRYPT(value, key, iv)` e um IV aleatório de 16 bytes gerado por `RANDOM_BYTES(16)`, e armazene o texto cifrado e o IV em colunas `VARBINARY`. Sem essa configuração, `AES_ENCRYPT(value, key)` usa o modo padrão, `aes-128-ecb`, que não é seguro para dados reais. A criptografia ECB é determinística: o mesmo texto em claro criptografado com a mesma chave sempre produz o mesmo texto cifrado. Um atacante que vê a sua coluna criptografada consegue identificar valores repetidos sem nunca conhecer a chave. O `encrypt()` do VillageSQL usa o modo CBC com um IV aleatório automaticamente, então entradas idênticas produzem saídas diferentes a cada vez.
+
+## Criptografia de Colunas, Criptografia de Tablespace e TLS {#column-encryption-tablespace-encryption-and-tls}
+
+O MySQL pode criptografar dados em três lugares:
+
+| Tipo | O que protege |
+|:---|:---|
+| Criptografia de colunas (esta página) | Os valores das colunas que você escolhe. Um usuário que consegue ler a tabela, mas não tem a chave, vê apenas o texto cifrado. |
+| Criptografia de tablespace | Os arquivos de tabelas InnoDB no disco. Ela precisa de um keyring carregado no servidor. |
+| TLS | O tráfego entre o cliente e o servidor. |
+
+[Hardening de Segurança do MySQL](/pt-BR/guides/security-hardening) cobre as conexões TLS.
 
 ## O Padrão do MySQL: Modo ECB {#the-mysql-default-ecb-mode}
 
@@ -81,7 +93,24 @@ O tipo de cifra define o comprimento da chave: 16 bytes para `'aes'` e `'aes-128
 
 ### O que armazenar {#what-to-store}
 
-A coluna `VARBINARY` guarda o IV (16 bytes) prefixado ao texto cifrado. O preenchimento PKCS7 sempre adiciona um bloco AES extra completo (16 bytes) quando o comprimento do texto em claro já é um múltiplo exato de 16 — nunca são zero bytes de preenchimento. Então a fórmula segura é comprimento do texto em claro + 32 bytes no total (16 para o IV, até 16 para o preenchimento). Dimensione a coluna com folga:
+A coluna `VARBINARY` guarda o IV (16 bytes) prefixado ao texto cifrado. O preenchimento PKCS7 sempre adiciona um bloco AES extra completo (16 bytes) quando o comprimento do texto em claro já é um múltiplo exato de 16, então o preenchimento nunca é de zero bytes. Por isso, a fórmula segura é comprimento do texto em claro + 32 bytes no total (16 para o IV, até 16 para o preenchimento). `LENGTH()` mostra o tamanho armazenado para 15, 16 e 17 bytes de texto em claro:
+
+```sql
+SET @key = 'my-32-byte-key-for-aes-256-here!';
+SELECT LENGTH(encrypt(REPEAT('x', 15), @key, 'aes-256')) AS len_15,
+       LENGTH(encrypt(REPEAT('x', 16), @key, 'aes-256')) AS len_16,
+       LENGTH(encrypt(REPEAT('x', 17), @key, 'aes-256')) AS len_17;
+```
+
+```
++--------+--------+--------+
+| len_15 | len_16 | len_17 |
++--------+--------+--------+
+|     32 |     48 |     48 |
++--------+--------+--------+
+```
+
+Dimensione a coluna com folga:
 
 ```sql
 -- For strings up to ~200 chars: VARBINARY(255) is sufficient
