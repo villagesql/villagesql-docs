@@ -29,21 +29,21 @@ The SDK catches an exception that leaves a VDF body, an aggregate's functions, o
 - An exception in compare or hash while the server compares, sorts, or groups stored values does not fail the statement. The server writes the exception to its error log and continues. After a compare exception the server treats the two values as equal, so `WHERE` and `ORDER BY` can return wrong results.
 - An exception in an aggregate's `clear` does not fail the statement and is not logged. Any state that `clear` did not reset carries over, so that group's result can be wrong.
 
-<Info>
-**Changed in 0.0.9-dev.** An exception in compare or hash now fails the
-statement when a SELECT compares, sorts, or groups stored values:
-`compare VDF '<name>' returned error: VDF threw an exception (<what>)`, or the
-`hash` equivalent. The old behavior described above — log and continue —
-still applies when there is no client to report to, such as a background
-thread; that fallback logs at most once a minute, plus a count of the
-suppressed failures.
-</Info>
-
 The SDK does not catch an exception that leaves a `bind`, prerun, or postrun
 hook that you register. Such an exception unwinds across the C ABI boundary with
 no handler anywhere above it, and the server process terminates. Ordinary SQL
 input reaches this: `std::stoi()` throws on a non-numeric string, and
 `nlohmann::json::dump()` throws on text that is not valid UTF-8.
+
+<Info>
+**Changed in 0.0.9-dev.** An exception that leaves prerun or postrun no longer
+terminates the server. An exception from prerun fails the statement:
+`ERROR 1123 (HY000): Can't initialize function '<name>'; VDF threw an
+exception (<what>)`. An exception from postrun is written to the server
+error log: `postrun of function '<name>' failed: VDF threw an exception
+(<what>)`. The behavior described above —
+the server process terminates — still applies to `bind`.
+</Info>
 
 Wrap the body of every entry point you register: VDFs, aggregate functions,
 `bind`, prerun, and postrun hooks, and the operations of a custom type.
@@ -249,7 +249,18 @@ signatures are:
 | Prerun | `void(vsql::PrerunArgs, vsql::PrerunResult)` |
 | Postrun | `void(vsql::PostrunArgs)` |
 
-Use `PrerunResult::set_user_data(void*)` to stash state; use `PostrunArgs::delete_state<T>()` to release it. If prerun calls `set_user_data(new T{})`, postrun **must** call `delete_state<T>()` — the SDK does not auto-free.
+Use `PrerunResult::set_user_data(void*)` to stash state; use `PostrunArgs::delete_state<T>()` to release it. If prerun calls `set_user_data(new T{})`, postrun **must** call `delete_state<T>()` — the SDK does not auto-free. A VDF may register `.postrun<&Hook>()` alone, without `.prerun<&Hook>()`; postrun still runs once per statement, with `PostrunArgs::user_data()` NULL.
+
+<Info>
+**Changed in 0.0.9-dev.** A postrun hook can also take a `vsql::PostrunResult`
+(`void(vsql::PostrunArgs, vsql::PostrunResult)`) and call
+`PostrunResult::error(msg)` to report a failure. Postrun runs after the
+statement's outcome is already decided, so this does not fail the statement:
+the server writes `postrun of function '<name>' failed: <msg>` to its error
+log. `PostrunResult` is in the development headers
+(`-DVSQL_USE_DEV_ABI=ON`); the stable headers still only accept
+`void(vsql::PostrunArgs)`.
+</Info>
 
 `PrerunArgs::type_at(i)` exposes the declared SQL type of each argument before any rows are read; on the returned `PrerunArgType`, `is_int()` is true for integers, `is_real()` for `FLOAT` and `DOUBLE`, `is_custom()` for custom types, and `is_str()` for strings, `DECIMAL` values (including literals such as `2.5`), and date and time values. Use this in prerun to validate argument types or call `PrerunResult::request_buffer_size(n)` to size the result buffer.
 
@@ -430,14 +441,6 @@ For cases like this, register a **bind-and-check-types hook** with
 ```cpp
 void my_hook(vsql::BindArgs args, vsql::BindResult out);
 ```
-
-<Info>
-**Changed in 0.0.9-dev.** An aggregate VDF can declare the same hook with
-`.bind_and_check_types<&Hook>()` on `make_aggregate_func<State, &result_fn>()`.
-It runs at resolution time, before any row is read, and works out an
-aggregate's return type parameters when the built-in rules cannot — for
-example an aggregate over `INT` that returns a parameterized custom type.
-</Info>
 
 A varargs VDF can declare `.bind_and_check_types<&Hook>()` too. A variadic call has no signature, so the hook is the only thing that can say what a bare string literal among the arguments should be: `BindResult::set_arg_type(i, type_name)` names argument `i` as one of this extension's own custom types, and naming a type registered by a different extension aborts the statement. Naming a type only sets a type on an argument the server could not type on its own, which today means a string constant. For a column or a nested VDF's result, the name is only checked against the type the argument already carries, and a disagreement aborts the statement. `set_arg(i, type_name, p)` sets a constant argument's type and its parameters together; parameters given for an argument whose type the hook did not name abort the statement. A varargs function's hook runs before the type-checking pass described below, and supplies the type each argument is checked against.
 
@@ -800,7 +803,7 @@ correctly after `INSTALL EXTENSION`.
 ```sql
 SELECT EXTENSION_NAME, NEGOTIATED_PROTOCOL, REGISTRATION_JSON
 FROM INFORMATION_SCHEMA.EXTENSION_REGISTRATION
-WHERE EXTENSION_NAME = 'my_extension';
+WHERE EXTENSION_NAME = 'my_ext';
 ```
 
 The [System Reference](/en/8.4/stable/reference#information_schema-extension_registration) describes each column.
