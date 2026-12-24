@@ -14,17 +14,18 @@ custom type and names the functions the index computes with. Both live in
 `<villagesql/preview/index_builder.h>`.
 
 <Warning>
-Supported today: the DDL that creates, alters, and drops a custom index; index
-maintenance on `INSERT`; and one query shape, a nearest-neighbor ordering
+Supported today: the DDL that creates, alters, and drops a custom index,
+including building one over a table that already holds rows; index
+maintenance on `INSERT`; and one query shape, a nearest-neighbour ordering
 served by the index.
 
-Not supported: building a custom index over a table that already holds rows,
-unless the statement forces `ALGORITHM=COPY`; `DELETE` on a table whose custom
-index declares `Index::Storage::REF_LOOKUP`; an `UPDATE` that changes an
-indexed column or the primary key; and every access pattern other than
-nearest-neighbor search. Four of the twelve required hooks — `mark_delete`,
-`purge`, `save`, and `restore` — must exist for the builder to compile and the
-server never calls them.
+Not supported: `DELETE` on a table whose custom index declares
+`Index::Storage::REF_LOOKUP`; an `UPDATE` that changes an indexed column or
+the primary key; and every access pattern other than nearest-neighbour
+search.
+Four of the twelve required hooks — `mark_delete`, `purge`, `save`, and
+`restore` — must exist for the builder to compile and the server never calls
+them.
 
 Statements naming a custom index are refused unless
 `vsql_allow_preview_extensions` is `ON`, the same setting that installing a
@@ -32,12 +33,18 @@ preview extension already requires.
 </Warning>
 
 <Info>
-**Changed in 0.0.9-dev.** The server calls `mark_delete`, `purge`, `save`, and
-`restore`, and requires a thirteenth hook, `validate`; the DML section below
-gives the signatures. `UPDATE` and `DELETE` work on any column and keep the
-index correct. Building a custom index over a table that holds rows, and some
-`ALTER TABLE` forms that rebuild a table with a custom index in place, crash the
-server with an assertion failure unless the statement forces `ALGORITHM=COPY`.
+**Changed in 0.0.9-dev.**
+
+- The server calls `mark_delete`, `purge`, `save`, and `restore`, and a
+  thirteenth hook, `validate`, is required.
+- An `UPDATE` or `DELETE` on any column, including an indexed column or the
+  primary key, succeeds and keeps the index correct — see the scan hooks
+  below for the index-type signature changes this needs.
+- Building a custom index over a table that already holds rows, and some
+  forms of `ALTER TABLE` that rebuild a table with a custom index through
+  InnoDB's native path, crash the server unless the statement forces
+  `ALGORITHM=COPY`. See the warnings further down this page before relying
+  on either.
 </Info>
 
 ## The Three Pieces
@@ -104,8 +111,8 @@ bool purge(Ctx *, const Index &, Segment::TrxRef,
 
 <Info>
 **Changed in 0.0.9-dev.** The server calls `mark_delete` and `purge` on an
-`UPDATE` or `DELETE` that touches an indexed row, so a stub leaves the old index
-entry behind. The signatures are the same.
+`UPDATE` or `DELETE` that touches an indexed row — stubbing them leaves the
+old index entry behind. Signatures are unchanged.
 </Info>
 
 The scan hooks answer queries. The server calls `begin`, `position`, `fetch`, and
@@ -125,11 +132,12 @@ void end(Index::Cursor *);
 ```
 
 <Info>
-**Changed in 0.0.9-dev.** The server calls `save` and `restore` to keep the
-cursor's position across a mini-transaction boundary, such as a lock wait, so a
-stub loses the scan's place. `fetch` has a `key_column_refs` output (filled instead of `keys` when the index declares
-`HAS_COLUMN_REF`) and a `trx_ref` output (the transaction that inserted the
-entry, set only for a locking read), and a new hook, `validate`, is required
+**Changed in 0.0.9-dev.** The server calls `save` and `restore`, to
+preserve and restore the cursor's position across a mini-transaction boundary
+such as a lock wait — stubbing them loses the scan's place. `fetch` takes two
+more outputs: `key_column_refs` (filled instead of `keys` when the index
+declares `HAS_COLUMN_REF`) and `trx_ref` (the transaction that inserted the
+entry, set only for a locking read). A new hook, `validate`, is required
 after it:
 
 ```cpp
@@ -181,14 +189,24 @@ The builder accepts five capability values, and the server acts on one:
 `RANGE_SCAN`, `REVERSE_SCAN`, and `ORDER_BY` compile and register, and the optimizer builds none of those paths. An `=` condition on the indexed column can still plan an `Index lookup` on the custom index, for example under `FORCE INDEX`, whatever the index declares, and that query fails with `ERROR 1031 (HY000): Table storage engine for '<table>' doesn't have this option`.
 
 The storage declaration that serves a nearest-neighbour scan is
-`Index::Storage::HAS_COLUMN_REF | Index::Storage::HAS_ROW_REF` on a single-column
-index over a column the extension stores itself. `HAS_COLUMN_REF` means each
-entry stores a stable column reference the server supplies rather than the full
-primary key, and it is what makes `get_key_data()` and `get_key_ref()` available.
-`REF_LOOKUP` means the index can re-locate an entry from that reference, and it
-carries an obligation: every entry must have a unique reference token.
+`Index::Storage::HAS_COLUMN_REF | Index::Storage::REF_LOOKUP` on a single-column
+index over a column the extension stores itself. `vsql_vector`'s `hnsw` index
+type declares this combination, which the worked KNN example further down
+this page relies on. `HAS_COLUMN_REF` means each entry stores a stable
+column reference the server supplies rather than the full primary key, and it
+is what makes `get_key_data()` and `get_key_ref()` available. `REF_LOOKUP`
+means the index can re-locate an entry from that reference, and it carries an
+obligation: every entry must have a unique reference token. The server uses
+that reference to resolve a scan hit back to its row through an internal
+mapping index, rather than through the primary key.
 
-`Index::Storage::HAS_ROW_REF` means each entry stores the primary key of the row it indexes: the server passes it to `insert()` in the `pkeys` array, `fetch()` must return it in `pkeys`, and the server resolves each hit with a primary-key lookup. An index that does not declare it is never chosen for a nearest-neighbour scan. Declare it together with `HAS_COLUMN_REF`.
+`Index::Storage::HAS_ROW_REF` means each entry stores the primary key of the
+row it indexes instead: the server passes it to `insert()` in the `pkeys`
+array, `fetch()` must return it in `pkeys`, and the server resolves each hit
+with a primary-key lookup directly, with no mapping index involved. The
+builder requires `storage_props()` to set at least one of `HAS_COLUMN_REF`
+or `HAS_ROW_REF` — the server needs one of the two to resolve a
+nearest-neighbour hit back to its row.
 
 ### Reading and Writing Column References
 
@@ -218,14 +236,16 @@ The server leaves both as null function pointers unless the index declared
 crashes rather than returning an error.
 
 <Info>
-**Changed in 0.0.9-dev.** `get_key_data()` takes two optional arguments after
-`key_data`: `trx_ref`, the transaction that wrote the value, and
-`delete_trx_ref`, the transaction that marked it deleted, or 0. The server
-fills both only for a locking read.
+**Changed in 0.0.9-dev.** `get_key_data()` takes two more optional arguments,
+`trx_ref` and `delete_trx_ref`, after `key_data`: `trx_ref` is the transaction
+that wrote the value, and `delete_trx_ref` is the transaction that marked it
+deleted, or 0 if it is not marked deleted. The server fills both only for a
+locking read. Existing calls that omit them are unaffected.
 
-`Index::is_transaction_active(trx_ref)` reports whether a transaction is still
-active. A `true` result can be stale by the time it returns; a `false` result
-is final, because the transaction has committed or rolled back.
+`Index` has `is_transaction_active(trx_ref)`, which reports whether a
+transaction reference is still active: `true` is a snapshot that may already
+be stale by the time it returns, `false` is permanent (the transaction has
+committed or rolled back).
 </Info>
 
 ### Index Options
@@ -276,12 +296,16 @@ index type that needs its options mid-scan has to copy them into the cursor in
 ## Index Functions
 
 An index function must be deterministic and must return `REAL`. Build one and
-hold it in a `static const` — the profile stores a reference to it, so its
-address has to outlive registration:
+hold it in a `static constexpr` — the profile stores a reference to it, so its
+address has to outlive registration. Build it with `vsql::make_func()` when a
+profile will bind it with `with_function()`; the extension must then also
+pass that same built descriptor to `.func()` on the extension builder, or no
+statement can name it. Build it with `make_index_function()` instead when a
+profile will only use it as a helper, which needs no `.func()`:
 
 ```cpp
-static const auto MY_INDEX_FN =
-    make_index_function<&my_index_fn>("my_index_fn")
+static constexpr auto MY_INDEX_FN =
+    vsql::make_func<&my_index_fn>("my_index_fn")
         .returns(vsql::REAL)
         .param(MY_TYPE)
         .param(MY_TYPE)
@@ -297,31 +321,28 @@ at `INSTALL EXTENSION` rather than at first use.
 
 A profile names the custom type, the index type, and the functions with their
 ids. `for_type()` takes the type *name string* — the same constant passed to
-`make_type` — not the type descriptor. `with_function()` and `with_helper()` take
-a built index function, not a name:
+`make_type` — not the type descriptor. `with_function()` and `with_helper()`
+take a built index function as a template argument, not a name. `with_function()`
+also takes a `FunctionKind`: `Order` for a function that defines the row
+order, the only kind currently supported — `Restrict`, a filter condition, is
+not yet supported:
 
 ```cpp
 static const auto MY_PROFILE =
     make_index_profile("my_profile")
         .for_type(kMyType)
         .using_index(kMyIndex)
-        .with_function(1, MY_DISTANCE_FN)
-        .with_helper(1, MY_HELPER_FN)
+        .with_function<MY_DISTANCE_FN>(1, FunctionKind::Order)
+        .with_helper<MY_HELPER_FN>(1)
         .ordering(Index::Ordering::ASC)
         .default_for_type(true)
         .build();
 ```
 
 Ids must be unique within each list, and the two lists are numbered
-independently — `with_function(1, ...)` and `with_helper(1, ...)` do not collide.
-A repeated id inside one list is rejected at `INSTALL EXTENSION`.
-
-<Info>
-**Changed in 0.0.9-dev.** A profile that binds more than one function with
-`with_function()`, such as an R-tree profile with separate L2, L1, and
-Chebyshev distances, ranks a KNN scan by the function that the query's
-`ORDER BY` names. On 0.0.8 and older, it ranks by the first function it binds.
-</Info>
+independently — `with_function<MY_DISTANCE_FN>(1, ...)` and
+`with_helper<MY_HELPER_FN>(1)` do not collide. A repeated id inside one list is
+rejected at `INSTALL EXTENSION`.
 
 `.default_for_type(true)` marks this profile as the one to use when a statement
 names no profile. It applies per type and index type pair, and defaults to false.
@@ -331,25 +352,26 @@ records `hnsw_l2`.
 `INSTALL EXTENSION` rejects an extension that registers two profiles with `.default_for_type(true)` for the same type and index type pair: `Failed to install extension '<extension>': index profile '<profile>': type '<type>' with index type '<index_type>' already has a default index profile '<other_profile>'`.
 
 `.ordering()` records the scan directions the profile supports, as `NONE`, `ASC`,
-`DESC`, or `ASC | DESC`. The server stores the value and nothing reads it. Only
-an ascending ordering is ever planned, whatever the profile declares: a profile that declares
-`DESC` alone still serves an ascending query, and a descending `ORDER BY` runs as a table scan.
+`DESC`, or `ASC | DESC`. Only an ascending ordering is ever planned, whatever
+the profile declares: a profile that declares `DESC` alone still serves an
+ascending query, and a descending `ORDER BY` runs as a table scan.
 
 <Info>
 **Changed in 0.0.9-dev.** `CREATE INDEX`, `ALTER TABLE ... ADD INDEX`, and an
-inline index in `CREATE TABLE` check each key part's direction against the
-profile's `.ordering()`, including the default profile when the statement names
-none. The statement is refused when the profile does not support the direction:
+inline index in `CREATE TABLE` check a written direction against the
+profile's declared `ordering()` and refuse a mismatch, including an explicit
+`ASC` or `DESC` written against a `NONE` profile, always a mismatch.
 
-```text
-ERROR 3219 (HY000): Index profile '<profile>' does not support <direction> order on column '<column>'
+A column with no direction written defaults to ascending, and that default is
+checked the same way unless the profile itself is `NONE`. A `NONE` profile
+skips the check only when no direction is written; any other profile —
+including a `DESC`-only one — still requires the implied `ASC` and refuses
+the column if the profile does not support it.
+
 ```
-
-On an ordered profile, a key part with no direction is ascending, and a
-profile that declares `DESC` alone refuses it with `Index profile '<profile>'
-does not support the default ASC order on column '<column>'`. A profile that
-declares `NONE` refuses both `ASC` and `DESC`, and accepts a key part with no
-direction.
+ERROR 3219 (HY000): Index profile '<profile>' does not support <direction> order on column '<column>'
+ERROR 3219 (HY000): Index profile '<profile>' does not support the default ASC order on column '<column>'
+```
 </Info>
 
 A hook calls a bound function through `index.profile()` or a bound helper
@@ -406,7 +428,7 @@ static constexpr auto MY_INDEX =
         .global()
             .capabilities(Index::Support::KNN)
             .storage_props(Index::Storage::HAS_COLUMN_REF |
-                           Index::Storage::HAS_ROW_REF)
+                           Index::Storage::REF_LOOKUP)
             .options<MyOptions, &MyOptions::parse>()
             .build();
 
@@ -414,7 +436,7 @@ static const auto MY_PROFILE =
     make_index_profile("my_profile")
         .for_type(kMyType)
         .using_index(kMyIndex)
-        .with_function(1, MY_INDEX_FN)
+        .with_function<MY_INDEX_FN>(1, FunctionKind::Order)
         .ordering(Index::Ordering::ASC)
         .default_for_type(true)
         .build();
@@ -427,14 +449,10 @@ VEF_GENERATE_ENTRY_POINTS(
         .with(INDEX_TYPE)
         .with(INDEX_PROFILE)
         .type(MY_TYPE)
-        // The bound function needs a SQL function of the same name, or no
-        // statement can name it and the index is never chosen.
-        .func(vsql::make_func<&my_index_fn>("my_index_fn")
-                  .returns(vsql::REAL)
-                  .param(MY_TYPE)
-                  .param(MY_TYPE)
-                  .deterministic()
-                  .build()))
+        // MY_INDEX_FN is the same descriptor .with_function() bound above;
+        // passing it to .func() too is what makes "my_index_fn" a SQL
+        // function, so a statement can name it and the index can be chosen.
+        .func(MY_INDEX_FN))
 ```
 
 Both capability objects must be `static` — the SDK holds pointers into them —
@@ -499,19 +517,13 @@ CREATE TABLE t2 (
 
 CREATE INDEX idx_c ON t2 (a hnsw_l1) USING EXTENDED(hnsw);
 
-ALTER TABLE t2 ADD INDEX idx_d (b vsql_vector.hnsw_inner_product)
-  USING EXTENDED(vsql_vector.hnsw);
-```
-
-<Info>
-**Changed in 0.0.9-dev.** `hnsw_inner_product` declares `DESC` alone, so
-`idx_d` names `DESC`:
-
-```sql
 ALTER TABLE t2 ADD INDEX idx_d (b vsql_vector.hnsw_inner_product DESC)
   USING EXTENDED(vsql_vector.hnsw);
 ```
-</Info>
+
+`hnsw_inner_product`'s profile declares `DESC` alone, so `idx_d` writes `DESC`
+explicitly; omitting it would check the implied `ASC` instead and fail with
+the direction-check error above.
 
 Dropping one is ordinary: `DROP INDEX`, `ALTER TABLE ... DROP INDEX`, or
 `DROP TABLE`, which removes the index metadata with the table. A custom index
@@ -524,36 +536,38 @@ is accepted. The index implementation enforces any key-size limit it needs.
 ## Reading and Writing Through a Custom Index
 
 Rows go in with `INSERT`, and the index is maintained as they do.
+
 `CREATE INDEX ... USING EXTENDED`, and adding one with `ALTER TABLE ... ADD
-INDEX`, only work on a table that has no rows yet — build the index before
-loading data:
+INDEX`, build the index over a table that already holds rows:
 
 ```sql
 CREATE TABLE t3 (id INT PRIMARY KEY, a SVECTOR(4) NOT NULL) ENGINE=InnoDB;
 INSERT INTO t3 VALUES (1, '[1.0,0.0,0.0,0.0]'), (2, '[2.0,0.0,0.0,0.0]');
-
-CREATE INDEX idx_t3 ON t3 (a) USING EXTENDED(hnsw);
-```
-```
-ERROR 3219 (HY000): InnoDB: Custom type operation failed. See server error log for details.
 ```
 
-The server error log gives the reason: `CREATE INDEX ... USING EXTENDED on a
-non-empty table is not supported yet; create the index before loading data.`
-To build the index over existing rows, add `ALGORITHM=COPY` to the statement.
-`COPY` inserts the rows one at a time instead of using InnoDB's bulk loader.
+<Warning>
+**Changed in 0.0.9-dev.** `CREATE INDEX idx_t3 ON t3 (a) USING
+EXTENDED(hnsw);` on the table above builds the index through InnoDB's
+parallel bulk-row loader, the default mechanism, and crashes the server with
+an assertion failure in `Custom_column::fetch_for_bulk_ddl`. This is the same
+bulk-loader code path the warnings further down this page describe for other
+DDL forms. A client sees `ERROR 2013 (HY000): Lost connection to MySQL server
+during query`, not a SQL-level refusal.
 
-<Info>
-**Changed in 0.0.9-dev.** `CREATE INDEX ... USING EXTENDED` on a table that
-holds rows crashes the server with an assertion failure instead of refusing
-it. `ALGORITHM=COPY` still builds the index over existing rows.
-</Info>
+Forcing `ALGORITHM=COPY` avoids it: `COPY` builds the index by scanning the
+table and calling `insert()` for each existing row instead of using the bulk
+loader, and that still works:
+
+```sql
+CREATE INDEX idx_t3 ON t3 (a) USING EXTENDED(hnsw) ALGORITHM=COPY;
+```
+</Warning>
 
 One query shape is served by a custom index:
 `ORDER BY <distance>(<column>, <reference>) LIMIT K` as the only ordering term,
 ascending, with a constant `<reference>` or a prepared-statement parameter with a
 bound value. A `NULL` or empty `<reference>` never gets the distance scan. The index must be single-column, its
-type must declare `Index::Support::KNN` and `Index::Storage::HAS_ROW_REF`, and its bound profile must supply the
+type must declare `Index::Support::KNN`, and its bound profile must supply the
 distance function. The column and the reference can be given in either order. A
 query that misses any of these conditions runs as a table scan and a sort, with
 no warning. `EXPLAIN` names the access:
@@ -575,8 +589,8 @@ EXPLAIN FORMAT=TREE
 ```
 
 ```
--> Limit: 2 row(s)
-    -> Index KNN scan on docs using idx_vec (vec <-> '[1.0,2.0,3.0,4.0]'), limit 2
+-> Limit: 2 row(s)  (cost=0.3 rows=2)
+    -> Index KNN scan on docs using idx_vec (vec <-> '[1,2,3,4]'), limit 2  (cost=0.3 rows=2)
 ```
 
 The server does not filter the index's own hits by the reading transaction's
@@ -615,20 +629,25 @@ UPDATE docs SET vec = '[0.0,0.0,0.0,0.0]' WHERE id = 1;
 ERROR 3219 (HY000): InnoDB: Custom type operation failed. See server error log for details.
 ```
 
-The server error log gives the reason: `UPDATE that changes an
+The server error log carries the specific reason: `UPDATE that changes an
 indexed column on a table with a custom index (USING EXTENDED) is not
 supported yet.` An `UPDATE` that changes the primary key draws the same
 error, because the primary key orders the table's own clustered index. An
 `UPDATE` that assigns only unindexed columns succeeds.
 
 <Info>
-**Changed in 0.0.9-dev.** `UPDATE`, `DELETE`, `REPLACE`, and
-`INSERT ... ON DUPLICATE KEY UPDATE` succeed on any column, including an indexed
-column or the primary key. They work on every custom index, `REF_LOOKUP`
-included, and keep the index correct. `UPDATE` and `DELETE` can use the
-`ORDER BY <distance>(...) LIMIT K` shape as their access path, the same as
-`SELECT`. Under `SERIALIZABLE`, no statement uses a custom index, because the
-index cannot provide the range locks that `SERIALIZABLE` needs.
+**Changed in 0.0.9-dev.** An `UPDATE` or `DELETE` succeeds on any column,
+including an indexed column or the primary key, and on every custom index,
+including one declaring `REF_LOOKUP`; `REPLACE` and
+`INSERT ... ON DUPLICATE KEY UPDATE` work the same way. The index is kept
+correct, not left pointing at stale data — `mark_delete` and `purge` run as
+part of the same statement.
+
+`UPDATE` and `DELETE` can themselves use the `ORDER BY <distance>(...) LIMIT K`
+shape above as their own access path, the same as `SELECT`, choosing the same
+access path under `REPEATABLE READ` and `READ COMMITTED` alike. Only
+`SERIALIZABLE` disables a custom index entirely, for every statement, because
+it cannot provide the range locks `SERIALIZABLE` needs.
 </Info>
 
 An `ALTER TABLE` that changes the primary key of a table with a custom index is
@@ -642,12 +661,22 @@ ERROR 3219 (HY000): VillageSQL: Changing the primary key of a table with a USING
 ```
 
 <Info>
-**Changed in 0.0.9-dev.** The server does not refuse a primary key change.
-`ALTER TABLE docs MODIFY id BIGINT NOT NULL` succeeds and keeps the index
-correct, because InnoDB copies the table row by row for this change. A change
-that InnoDB makes in place, such as `ALTER TABLE ... DROP PRIMARY KEY, ADD
-PRIMARY KEY (...)`, crashes the server. Force `ALGORITHM=COPY` on any
-`ALTER TABLE` that changes the primary key of a table with a custom index.
+**Changed in 0.0.9-dev.** Nothing refuses this. The result depends on which
+DDL algorithm InnoDB picks for the specific change, not on anything the
+statement says.
+
+- `ALTER TABLE docs MODIFY id BIGINT NOT NULL`, the statement above, succeeds
+  silently: InnoDB does that particular change by copying the table row by
+  row (the same path `ALGORITHM=COPY` forces). This keeps the index correct
+  as a side effect of using `insert()` for every row.
+- A change that InnoDB performs through its native rebuilder instead —
+  `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)` is one — crashes
+  the server with the same assertion failure as building a custom index over
+  existing rows (both reach `Custom_column::fetch_for_bulk_ddl` through
+  InnoDB's one bulk-row-build path).
+
+Force `ALGORITHM=COPY` on any `ALTER TABLE` that touches the primary key of a
+table with a custom index.
 </Info>
 
 Adding a column, or modifying a column other than the primary key, leaves the
@@ -656,28 +685,33 @@ table's existing custom index in place. Forcing a table rebuild with
 rebuilt index survives a restart.
 
 <Info>
-**Changed in 0.0.9-dev.** An `ALTER TABLE` that uses `MODIFY` or `CHANGE` to
-turn a custom type column that carries a custom index into a string type, such
-as `VARCHAR`, `VARBINARY`, `BLOB`, or `TEXT`, is refused:
+**Changed in 0.0.9-dev.** `ALTER TABLE ... MODIFY` or `... CHANGE` converting
+one of a custom index's own key columns to a string type — `VARCHAR`,
+`VARBINARY`, `BLOB`, or `TEXT` — is refused unless the index was already
+dropped. Dropping it in the same statement or an earlier one avoids the
+refusal; the error names the column, its required type, and the bound
+profile:
 
-```text
+```
 ERROR 3219 (HY000): Column '<column>' is not of type '<type>' (extension '<extension>') required by index profile '<profile>'
 ```
 
-To change the column to a string type, drop every custom index on the column,
-in the same statement or before it. On `t2` above, column `a` carries `idx_a` and `idx_c`:
-
 ```sql
-ALTER TABLE t2 DROP INDEX idx_a, DROP INDEX idx_c, MODIFY a VARBINARY(16);
+ALTER TABLE docs DROP INDEX idx_vec, MODIFY vec VARBINARY(16);
 ```
+
+A change to a column that is not one of the index's key columns still leaves
+the index in place, unaffected by this refusal.
 </Info>
 
-<Info>
-**Changed in 0.0.9-dev.** On a table that holds rows and has a custom index,
-`ALTER TABLE ... FORCE, ALGORITHM=INPLACE` crashes the server with an assertion
-failure. `ALGORITHM=COPY` rebuilds the table and
-the index correctly.
-</Info>
+<Warning>
+**Changed in 0.0.9-dev.** Forcing a rebuild of a table that already has rows
+and a custom index — `ALGORITHM=INPLACE, FORCE` with no other change
+included — crashes the server. The assertion failure is the same one as
+building a custom index over existing rows: both reach
+`Custom_column::fetch_for_bulk_ddl` through InnoDB's one bulk-row-build path.
+`ALGORITHM=COPY` still rebuilds the table and the index correctly.
+</Warning>
 
 ## What the Server Reports
 
@@ -737,6 +771,41 @@ SELECT * FROM villagesql.custom_indexes;
 ERROR 3554 (HY000): Access to table 'villagesql.custom_indexes' is rejected.
 ```
 
-Treat them as server-internal. `SHOW CREATE TABLE` and
-`INFORMATION_SCHEMA.STATISTICS` are the supported way to inspect a custom index
-from a client.
+Treat them as server-internal. `SHOW CREATE TABLE`, `INFORMATION_SCHEMA.STATISTICS`,
+and the `INFORMATION_SCHEMA` views below are how a client inspects a custom
+index.
+
+<Info>
+**Changed in 0.0.9-dev.** Five `INFORMATION_SCHEMA` views expose this
+metadata to a client:
+
+- `CUSTOM_INDEXES` and `CUSTOM_INDEX_COLUMNS` are built on the two internal
+  tables above, one row per custom index and one row per key column. Both
+  are filtered by `CAN_ACCESS_TABLE` so a client sees only the indexes on
+  tables it has privilege on.
+- `EXTENSION_INDEX_TYPES`, `EXTENSION_INDEX_PROFILES`, and
+  `EXTENSION_INDEX_PROFILE_FUNCTIONS` describe installed index-type, profile,
+  and profile-function software instead. Their rows name no user object, so
+  these three are not privilege-filtered.
+
+```sql
+SELECT * FROM INFORMATION_SCHEMA.CUSTOM_INDEXES
+WHERE TABLE_SCHEMA = 'isdemo' AND TABLE_NAME = 't2'\G
+```
+
+```
+*************************** 1. row ***************************
+                 INDEX_ID: 1
+            TABLE_CATALOG: def
+             TABLE_SCHEMA: isdemo
+               TABLE_NAME: t2
+               INDEX_NAME: idx_a
+INDEX_TYPE_EXTENSION_NAME: vsql_vector
+          INDEX_TYPE_NAME: hnsw
+    INDEX_TYPE_PARAMETERS: {}
+              STORAGE_REF: 25769803784
+      MAPPING_INDEX_SPACE: 8
+  MAPPING_INDEX_ROOT_PAGE: 8
+```
+
+</Info>
