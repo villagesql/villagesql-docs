@@ -82,9 +82,9 @@ void end(Index::Cursor *);
 
 ビルダーは5つの機能値を受け付けますが、サーバーが動作するのは1つだけです。それは `Index::Support::KNN` で、`ORDER BY <distance>(<column>, <reference>) LIMIT K` のための K 近傍スキャンです。`POINT_LOOKUP`、`RANGE_SCAN`、`REVERSE_SCAN`、`ORDER_BY` はコンパイルされ登録されますが、オプティマイザはそれらのパスをどれも構築しません。インデックス対象のカラムに対する `=` 条件は、インデックスが何を宣言していても、たとえば `FORCE INDEX` の下では依然としてカスタムインデックスに対する `Index lookup` を計画する場合があり、そのクエリは `ERROR 1031 (HY000): Table storage engine for '<table>' doesn't have this option` で失敗します。
 
-最近傍スキャンを処理するストレージ宣言は、拡張機能自身が格納するカラムに対する単一カラムのインデックスにおける `Index::Storage::HAS_COLUMN_REF | Index::Storage::HAS_ROW_REF` です。`HAS_COLUMN_REF` は、各エントリがプライマリキー全体ではなく、サーバーが提供する安定したカラム参照を格納することを意味し、これにより `get_key_data()` と `get_key_ref()` が利用可能になります。`REF_LOOKUP` は、インデックスがその参照からエントリを再特定できることを意味し、義務が伴います。すべてのエントリは一意の参照トークンを持たなければなりません。
+最近傍スキャンを処理するストレージ宣言は、拡張機能自身が格納するカラムに対する単一カラムのインデックスにおける `Index::Storage::HAS_COLUMN_REF | Index::Storage::REF_LOOKUP` です。`vsql_vector` の `hnsw` インデックスタイプはこの組み合わせを宣言しており、このページの後半にある実例でもそれをインストールしてクエリを実行しています。`HAS_COLUMN_REF` は、各エントリがプライマリキー全体ではなく、サーバーが提供する安定したカラム参照を格納することを意味し、これにより `get_key_data()` と `get_key_ref()` が利用可能になります。`REF_LOOKUP` は、インデックスがその参照からエントリを再特定できることを意味し、義務が伴います。すべてのエントリは一意の参照トークンを持たなければなりません。サーバーはその参照を使って、プライマリキーを介するのではなく、内部のマッピングインデックスを介してスキャンのヒットを対応する行へ解決します。
 
-`Index::Storage::HAS_ROW_REF` は、各エントリがインデックス対象の行のプライマリキーを格納することを意味します。サーバーはそれを `pkeys` 配列で `insert()` に渡し、`fetch()` はそれを `pkeys` で返さなければならず、サーバーは各ヒットをプライマリキーのルックアップで解決します。これを宣言しないインデックスは、最近傍スキャンに決して選択されません。`HAS_COLUMN_REF` と一緒に宣言してください。
+`Index::Storage::HAS_ROW_REF` は、各エントリがインデックス対象の行のプライマリキーを代わりに格納することを意味します。サーバーはそれを `pkeys` 配列で `insert()` に渡し、`fetch()` はそれを `pkeys` で返さなければならず、サーバーはマッピングインデックスを介さずに、プライマリキーのルックアップで直接各ヒットを解決します。インデックスタイプは、`HAS_ROW_REF` を宣言しない場合は必ず `HAS_COLUMN_REF` を宣言します — サーバーは最近傍スキャンのヒットを対応する行へ解決するために、この2つのいずれかを必要とします。
 
 ### カラム参照の読み取りと書き込み {#reading-and-writing-column-references}
 
@@ -218,7 +218,7 @@ static constexpr auto MY_INDEX =
         .global()
             .capabilities(Index::Support::KNN)
             .storage_props(Index::Storage::HAS_COLUMN_REF |
-                           Index::Storage::HAS_ROW_REF)
+                           Index::Storage::REF_LOOKUP)
             .options<MyOptions, &MyOptions::parse>()
             .build();
 
@@ -299,7 +299,7 @@ ALTER TABLE t2 ADD INDEX idx_d (b vsql_vector.hnsw_inner_product)
 
 行は `INSERT` で入り、それに応じてインデックスが保守されます。すでに行を保持しているテーブルにインデックスを作成することもでき、その行に対してインデックスが構築されます。この構築はオンライン DDL として実行されるのではなく、テーブルへの書き込みをブロックします。読み取りは継続します。カスタムインデックスは、`ALGORITHM=INPLACE`、`ALGORITHM=COPY`、または句なしの場合にオフラインの構築パスを取ります。これは、同時の書き込みをカスタムインデックスに再生するものがまだ存在しないためです。`ALGORITHM=INSTANT` と `LOCK=NONE` は拒否されます。
 
-カスタムインデックスが処理するクエリ形状は1つです。唯一の順序付け項として、定数の `<reference>` または値がバインドされたプリペアドステートメントのパラメータを `<reference>` に持つ昇順の `ORDER BY <distance>(<column>, <reference>) LIMIT K` です。`NULL` または空の `<reference>` に対しては、距離スキャンは決して使用されません。インデックスは単一カラムでなければならず、そのタイプは `Index::Support::KNN` と `Index::Storage::HAS_ROW_REF` を宣言しなければならず、結び付けられたプロファイルは距離関数を提供しなければなりません。カラムと参照はどちらの順序でも指定できます。これらの条件のいずれかを満たさないクエリは、警告なしにテーブルスキャンとソートとして実行されます。`EXPLAIN` はアクセスを示します：
+カスタムインデックスが処理するクエリ形状は1つです。唯一の順序付け項として、定数の `<reference>` または値がバインドされたプリペアドステートメントのパラメータを `<reference>` に持つ昇順の `ORDER BY <distance>(<column>, <reference>) LIMIT K` です。`NULL` または空の `<reference>` に対しては、距離スキャンは決して使用されません。インデックスは単一カラムでなければならず、そのタイプは `Index::Support::KNN` と、`Index::Storage::HAS_ROW_REF` または `Index::Storage::REF_LOOKUP` を伴う `Index::Storage::HAS_COLUMN_REF` のいずれかを宣言しなければならず、結び付けられたプロファイルは距離関数を提供しなければなりません。カラムと参照はどちらの順序でも指定できます。これらの条件のいずれかを満たさないクエリは、警告なしにテーブルスキャンとソートとして実行されます。`EXPLAIN` はアクセスを示します：
 
 ```sql
 CREATE TABLE docs (
