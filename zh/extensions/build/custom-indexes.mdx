@@ -82,9 +82,9 @@ void end(Index::Cursor *);
 
 构建器接受五个能力值，而服务器只对其中一个采取行动：`Index::Support::KNN`，即用于 `ORDER BY <distance>(<column>, <reference>) LIMIT K` 的 k 最近邻扫描。`POINT_LOOKUP`、`RANGE_SCAN`、`REVERSE_SCAN` 和 `ORDER_BY` 可以编译和注册，但优化器不会构建其中任何一种路径。无论索引声明了什么，被索引列上的 `=` 条件仍然可能在自定义索引上规划出 `Index lookup`（例如在 `FORCE INDEX` 下），而该查询会以 `ERROR 1031 (HY000): Table storage engine for '<table>' doesn't have this option` 失败。
 
-为最近邻扫描提供服务的存储声明是：在扩展程序自行存储的列上的单列索引中声明 `Index::Storage::HAS_COLUMN_REF | Index::Storage::HAS_ROW_REF`。`HAS_COLUMN_REF` 表示每个条目存储服务器提供的稳定列引用，而不是完整的主键，正是它使 `get_key_data()` 和 `get_key_ref()` 可用。`REF_LOOKUP` 表示索引可以根据该引用重新定位某个条目，并且它带来一项义务：每个条目都必须具有唯一的引用令牌。
+为最近邻扫描提供服务的存储声明是：在扩展程序自行存储的列上的单列索引中声明 `Index::Storage::HAS_COLUMN_REF | Index::Storage::REF_LOOKUP`。`vsql_vector` 自己的 `hnsw` 索引类型就声明了这一组合，本页后面的实例也会安装并查询它。`HAS_COLUMN_REF` 表示每个条目存储服务器提供的稳定列引用，而不是完整的主键，正是它使 `get_key_data()` 和 `get_key_ref()` 可用。`REF_LOOKUP` 表示索引可以根据该引用重新定位某个条目，并且它带来一项义务：每个条目都必须具有唯一的引用令牌。服务器使用该引用，通过内部的映射索引而不是主键，将扫描命中结果解析回对应的行。
 
-`Index::Storage::HAS_ROW_REF` 表示每个条目存储它所索引的行的主键：服务器在 `pkeys` 数组中将其传递给 `insert()`，`fetch()` 必须在 `pkeys` 中返回它，服务器通过主键查找来解析每个命中结果。未声明它的索引永远不会被选中用于最近邻扫描。请将它与 `HAS_COLUMN_REF` 一起声明。
+`Index::Storage::HAS_ROW_REF` 表示每个条目改为存储它所索引的行的主键：服务器在 `pkeys` 数组中将其传递给 `insert()`，`fetch()` 必须在 `pkeys` 中返回它，服务器直接通过主键查找来解析每个命中结果，不涉及任何映射索引。只要索引类型没有声明 `HAS_ROW_REF`，它就会声明 `HAS_COLUMN_REF`——服务器需要这两者之一，才能将最近邻扫描的命中结果解析回对应的行。
 
 ### 读取和写入列引用 {#reading-and-writing-column-references}
 
@@ -218,7 +218,7 @@ static constexpr auto MY_INDEX =
         .global()
             .capabilities(Index::Support::KNN)
             .storage_props(Index::Storage::HAS_COLUMN_REF |
-                           Index::Storage::HAS_ROW_REF)
+                           Index::Storage::REF_LOOKUP)
             .options<MyOptions, &MyOptions::parse>()
             .build();
 
@@ -299,7 +299,7 @@ ALTER TABLE t2 ADD INDEX idx_d (b vsql_vector.hnsw_inner_product)
 
 行通过 `INSERT` 写入，索引也随之得到维护。在已经包含行的表上创建索引同样可行，并且会基于这些行构建索引。该构建会阻塞对表的写入，而不是作为在线 DDL 运行；读取则继续进行。使用 `ALGORITHM=INPLACE`、`ALGORITHM=COPY` 或不带子句时，自定义索引都走离线构建路径，因为目前还没有任何机制能把并发写入重放到自定义索引中。`ALGORITHM=INSTANT` 和 `LOCK=NONE` 会被拒绝。
 
-自定义索引只为一种查询形态提供服务：以 `ORDER BY <distance>(<column>, <reference>) LIMIT K` 作为唯一的排序项、升序，且 `<reference>` 为常量或已绑定值的预处理语句参数。`NULL` 或空的 `<reference>` 永远不会获得距离扫描。索引必须是单列索引，其类型必须声明 `Index::Support::KNN` 和 `Index::Storage::HAS_ROW_REF`，并且其绑定的配置文件必须提供该距离函数。列和参考值可以按任一顺序给出。不满足其中任何一个条件的查询会以表扫描加排序的方式运行，且没有警告。`EXPLAIN` 会指明访问方式：
+自定义索引只为一种查询形态提供服务：以 `ORDER BY <distance>(<column>, <reference>) LIMIT K` 作为唯一的排序项、升序，且 `<reference>` 为常量或已绑定值的预处理语句参数。`NULL` 或空的 `<reference>` 永远不会获得距离扫描。索引必须是单列索引，其类型必须声明 `Index::Support::KNN`，并且声明 `Index::Storage::HAS_ROW_REF` 与 `Index::Storage::HAS_COLUMN_REF`（连同 `Index::Storage::REF_LOOKUP`）二者之一，其绑定的配置文件必须提供该距离函数。列和参考值可以按任一顺序给出。不满足其中任何一个条件的查询会以表扫描加排序的方式运行，且没有警告。`EXPLAIN` 会指明访问方式：
 
 ```sql
 CREATE TABLE docs (
